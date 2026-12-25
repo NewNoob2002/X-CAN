@@ -165,7 +165,6 @@ ALLOWED_TARGETS: dict[str, frozenset[str]] = {
     "bsp": frozenset(
         {
             "bsp",
-            "driver/bus",
             "interface",
             "lib",
             "platform",
@@ -194,7 +193,9 @@ NO_HW_OR_RTOS_LAYERS = frozenset({"app", "module", "interface", "lib"})
 # Layers that must never include FreeRTOS headers directly (only osal wraps it).
 NO_RTOS_LAYERS = frozenset({"app", "module", "interface", "lib", "driver/bus", "bsp"})
 
-INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
+INCLUDE_DIRECTIVE_RE = re.compile(r'^\s*#\s*(include(?:_next)?)(?=$|[\s"<])(.*)$')
+QUOTED_INCLUDE_RE = re.compile(r'^"([^"]+)"$')
+ANGLE_INCLUDE_RE = re.compile(r"^<([^>]+)>$")
 
 
 @dataclass(frozen=True)
@@ -288,99 +289,139 @@ def classify_vendor_header_name(inc_path: str) -> str | None:
     return None
 
 
-def strip_c_comments(text: str) -> str:
-    """Strip /* ... */ and // ... comments while preserving line numbers."""
-    out: list[str] = []
+def splice_line_continuations(text: str) -> list[tuple[str, int]]:
+    """Apply C translation phase 2 (\\\n splicing) while preserving physical lines."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    out: list[tuple[str, int]] = []
     idx = 0
-    length = len(text)
+    length = len(normalized)
+    phys_line = 1
+
+    while idx < length:
+        ch = normalized[idx]
+        if ch == "\\" and idx + 1 < length and normalized[idx + 1] == "\n":
+            idx += 2
+            phys_line += 1
+            continue
+        out.append((ch, phys_line))
+        if ch == "\n":
+            phys_line += 1
+        idx += 1
+
+    return out
+
+
+def strip_c_comments_stream(chars: list[tuple[str, int]]) -> list[tuple[str, int]]:
+    """Apply C translation phase 3 comment removal, preserving physical line numbers."""
+    out: list[tuple[str, int]] = []
+    idx = 0
+    length = len(chars)
     state = "normal"
 
     while idx < length:
-        ch = text[idx]
-        nxt = text[idx + 1] if idx + 1 < length else ""
+        ch, line_no = chars[idx]
+        nxt = chars[idx + 1][0] if idx + 1 < length else ""
 
         if state == "normal":
             if ch == "/" and nxt == "/":
-                out.append("  ")
+                out.append((" ", line_no))
                 idx += 2
                 state = "line_comment"
             elif ch == "/" and nxt == "*":
-                out.append("  ")
+                out.append((" ", line_no))
                 idx += 2
                 state = "block_comment"
             elif ch == '"':
-                out.append(ch)
+                out.append((ch, line_no))
                 idx += 1
                 state = "string"
             elif ch == "'":
-                out.append(ch)
+                out.append((ch, line_no))
                 idx += 1
                 state = "char"
             else:
-                out.append(ch)
+                out.append((ch, line_no))
                 idx += 1
         elif state == "line_comment":
             if ch == "\n":
-                out.append("\n")
+                out.append(("\n", line_no))
                 state = "normal"
-            else:
-                out.append(" ")
             idx += 1
         elif state == "block_comment":
             if ch == "*" and nxt == "/":
-                out.append("  ")
                 idx += 2
                 state = "normal"
-            elif ch == "\n":
-                out.append("\n")
-                idx += 1
             else:
-                out.append(" ")
                 idx += 1
         elif state == "string":
-            if ch == "\\" and nxt:
-                out.append(ch)
-                out.append(nxt)
+            if ch == "\\" and idx + 1 < length:
+                out.append(chars[idx])
+                out.append(chars[idx + 1])
                 idx += 2
-            elif ch == '"':
-                out.append(ch)
-                idx += 1
-                state = "normal"
-            elif ch == "\n":
-                out.append("\n")
+            elif ch == '"' or ch == "\n":
+                out.append((ch, line_no))
                 idx += 1
                 state = "normal"
             else:
-                out.append(ch)
+                out.append((ch, line_no))
                 idx += 1
         elif state == "char":
-            if ch == "\\" and nxt:
-                out.append(ch)
-                out.append(nxt)
+            if ch == "\\" and idx + 1 < length:
+                out.append(chars[idx])
+                out.append(chars[idx + 1])
                 idx += 2
-            elif ch == "'":
-                out.append(ch)
-                idx += 1
-                state = "normal"
-            elif ch == "\n":
-                out.append("\n")
+            elif ch == "'" or ch == "\n":
+                out.append((ch, line_no))
                 idx += 1
                 state = "normal"
             else:
-                out.append(ch)
+                out.append((ch, line_no))
                 idx += 1
 
-    return "".join(out)
+    return out
 
 
-def extract_includes(text: str) -> list[tuple[int, str, str]]:
-    """Return list of (1-based line_no, delimiter, include_path) outside comments."""
-    cleaned = strip_c_comments(text)
-    results: list[tuple[int, str, str]] = []
-    for line_no, line in enumerate(cleaned.splitlines(), start=1):
-        match = INCLUDE_RE.match(line)
-        if match is not None:
-            results.append((line_no, match.group(1), match.group(2).strip()))
+def extract_includes(text: str) -> list[tuple[int, str | None, str]]:
+    """Return list of (1-based line_no, delimiter_or_None, target_or_raw) outside comments.
+
+    Handles C backslash-newline line continuations and reports non-literal or
+    malformed #include directives with delimiter=None.
+    """
+    cleaned = strip_c_comments_stream(splice_line_continuations(text))
+    results: list[tuple[int, str | None, str]] = []
+
+    line_chars: list[tuple[str, int]] = []
+
+    def process_logical_line(entries: list[tuple[str, int]]) -> None:
+        if not entries:
+            return
+        line_str = "".join(ch for ch, _ in entries)
+        match = INCLUDE_DIRECTIVE_RE.match(line_str)
+        if match is None:
+            return
+        hash_pos = line_str.find("#")
+        line_no = entries[hash_pos][1] if hash_pos >= 0 else entries[0][1]
+        directive = match.group(1)
+        rest = match.group(2).strip()
+        if directive == "include":
+            quoted = QUOTED_INCLUDE_RE.match(rest)
+            if quoted is not None:
+                results.append((line_no, '"', quoted.group(1).strip()))
+                return
+            angled = ANGLE_INCLUDE_RE.match(rest)
+            if angled is not None:
+                results.append((line_no, "<", angled.group(1).strip()))
+                return
+        results.append((line_no, None, line_str.strip()))
+
+    for ch, line_no in cleaned:
+        if ch == "\n":
+            process_logical_line(line_chars)
+            line_chars = []
+        else:
+            line_chars.append((ch, line_no))
+    process_logical_line(line_chars)
+
     return results
 
 
@@ -581,6 +622,16 @@ def lint_tree(root: Path) -> tuple[int, list[Violation]]:
             continue
 
         for line_no, delim, inc_path in extract_includes(text):
+            if delim is None:
+                violations.append(
+                    Violation(
+                        rel_posix,
+                        line_no,
+                        f"non-literal or malformed #include directive: {inc_path}",
+                    )
+                )
+                continue
+
             if delim == "<":
                 if inc_path in STD_C_HEADERS:
                     continue

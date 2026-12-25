@@ -76,7 +76,6 @@ def make_valid_tree(root: Path) -> None:
             "bsp/board.h": '#include "interface/can_if.h"\n',
             "bsp/board.c": (
                 '#include "board.h"\n'
-                '#include "driver/bus/fdcan.h"\n'
                 '#include "stm32g4xx.h"\n'
             ),
             # OSAL
@@ -235,6 +234,82 @@ class ArchLintTests(unittest.TestCase):
             res = run_lint(root)
             self.assertEqual(res.returncode, 1)
             self.assertIn("driver/bus/fdcan.c:1:", res.stdout)
+
+    def test_bsp_to_driver_bus_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_valid_tree(root)
+            write_files(
+                root,
+                {
+                    "bsp/board.c": (
+                        '#include "board.h"\n'
+                        '#include "driver/bus/fdcan.h"\n'
+                    )
+                },
+            )
+            res = run_lint(root)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("bsp/board.c:2:", res.stdout)
+            self.assertIn("driver/bus", res.stdout)
+
+    def test_driver_bus_to_bsp_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_valid_tree(root)
+            write_files(
+                root,
+                {
+                    "driver/bus/fdcan.c": (
+                        '#include "fdcan.h"\n'
+                        '#include "bsp/board.h"\n'
+                    )
+                },
+            )
+            res = run_lint(root)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("driver/bus/fdcan.c:2:", res.stdout)
+            self.assertIn("bsp", res.stdout)
+
+    def test_non_literal_include_macro_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_valid_tree(root)
+            write_files(
+                root,
+                {
+                    "module/can_stream/can_stream.c": (
+                        '#include "can_stream.h"\n'
+                        "#include SOME_MACRO\n"
+                    )
+                },
+            )
+            res = run_lint(root)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("module/can_stream/can_stream.c:2:", res.stdout)
+            self.assertIn("non-literal", res.stdout)
+
+    def test_line_continuation_include_fails_with_correct_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_valid_tree(root)
+            write_files(
+                root,
+                {
+                    "module/can_stream/can_stream.c": (
+                        '#include "can_stream.h"\n'
+                        "#include \\\n"
+                        '"driver/bus/fdcan.h"\n'
+                        '#include "FreeRTOS.h"\n'
+                    )
+                },
+            )
+            res = run_lint(root)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("module/can_stream/can_stream.c:2:", res.stdout)
+            self.assertIn("driver/bus", res.stdout)
+            self.assertIn("module/can_stream/can_stream.c:4:", res.stdout)
+            self.assertIn("FreeRTOS", res.stdout)
 
     def test_platform_to_bsp_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
