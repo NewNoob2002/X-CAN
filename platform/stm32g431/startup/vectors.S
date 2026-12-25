@@ -1,6 +1,13 @@
     .syntax unified
     .thumb
 
+    /* RM0440 §5.4：FLASH_OPTR 器件地址和 SRAM_PE 位。 */
+    .equ FLASH_OPTR, 0x40022020
+    .equ SRAM_PARITY_DISABLED, (1 << 24)
+    /* RM0440 §7.4：CSS 中断清除寄存器和 CSSC 位。 */
+    .equ RCC_CICR, 0x40021020
+    .equ RCC_CSSC, (1 << 8)
+
     .section .text.Reset_Handler,"ax",%progbits
     .global Reset_Handler
     .type Reset_Handler, %function
@@ -8,8 +15,23 @@
 Reset_Handler:
     /* 先屏蔽 IRQ，待向量表和运行时就绪后由 RTOS 开启。 */
     cpsid i
+    ldr r0, =FLASH_OPTR
+    ldr r1, [r0]
+    tst r1, #SRAM_PARITY_DISABLED
+    /* ES0431 §2.2.7：开启奇偶校验须用方法 1，本板在此配置下无栈停机。 */
+    beq.w platform_halt
+
+    /* 方法 2：每个 SRAM 实例先读一次，再允许使用栈和静态存储。 */
+    mov.w r0, #0x20000000
+    ldr r1, [r0]
+    add.w r0, r0, #0x4000
+    ldr r1, [r0]
+    mov.w r0, #0x10000000
+    ldr r1, [r0]
+    bl bsp_safe_state
     b platform_reset
     .size Reset_Handler, . - Reset_Handler
+    .ltorg
 
     .section .text.platform_halt,"ax",%progbits
     .global platform_halt
@@ -17,8 +39,22 @@ Reset_Handler:
     .thumb_func
 platform_halt:
     cpsid i
+    ldr r0, =stack_top
+    msr msp, r0
+    /* 任务调用时也放弃 PSP。两个板级钩子均不能使用 SRAM。 */
+    movs r0, #0
+    msr control, r0
+    isb
+    bl bsp_safe_state
+    bl bsp_failure_led_on
+    /* RM0440 §7.2.9：CSS 通过 NMI 到达此处，安全态之后清除其挂起标志。 */
+    ldr r0, =RCC_CICR
+    mov.w r1, #RCC_CSSC
+    str r1, [r0]
+    dsb
 1:  b 1b
     .size platform_halt, . - platform_halt
+    .ltorg
 
     .macro vector handler
     .weak \handler

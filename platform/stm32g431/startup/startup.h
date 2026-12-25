@@ -1,7 +1,28 @@
 #ifndef XCAN_STARTUP_H
 #define XCAN_STARTUP_H
 
-/** @brief 屏蔽可配置优先级的异常，停在故障现场。 */
+#include <stdint.h>
+
+typedef struct
+{
+    uint32_t reset_flags;
+    uint32_t device_id;
+    uint32_t option_bytes;
+} platform_reset_info_t;
+
+/**
+ * @brief 读取复位标志、器件 ID 和选项字节，随后清除复位标志。
+ * @return 启动时的寄存器快照。
+ */
+platform_reset_info_t platform_read_reset_info(void);
+
+/** @brief 屏蔽 IRQ，重新装载 MSP，进入板级安全态后停机。 */
 _Noreturn void platform_halt(void);
+
+/** @brief BSP 必须提供无栈、可重复调用的安全态钩子。 */
+void bsp_safe_state(void);
+
+/** @brief BSP 必须提供无栈的故障灯钩子，仅在安全态后调用。 */
+void bsp_failure_led_on(void);
 
 #endif

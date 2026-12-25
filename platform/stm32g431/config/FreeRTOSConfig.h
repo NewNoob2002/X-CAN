@@ -1,11 +1,11 @@
 #ifndef FREERTOS_CONFIG_H
 #define FREERTOS_CONFIG_H
 
+#include "platform_clock.h"
 #include "startup.h"
 #include "stm32g431xx.h"
 
-/* M0 使用复位时的 HSI16。 */
-#define configCPU_CLOCK_HZ                     16000000UL
+#define configCPU_CLOCK_HZ                     (platform_clock_hz())
 #define configTICK_RATE_HZ                     1000U
 #define configTICK_TYPE_WIDTH_IN_BITS          TICK_TYPE_WIDTH_32_BITS
 #define configUSE_PREEMPTION                   1
@@ -19,6 +19,7 @@
 #define configSUPPORT_DYNAMIC_ALLOCATION       0
 #define configKERNEL_PROVIDED_STATIC_MEMORY    0
 #define configCHECK_FOR_STACK_OVERFLOW         2
+#define configTASK_RETURN_ADDRESS             platform_halt
 #define INCLUDE_vTaskDelay                     1
 
 /* NVIC 优先级字段在高 4 位，优先级 0～4 的 ISR 不得调用内核。 */

@@ -5,6 +5,8 @@
 #include "stm32g4xx_ll_cortex.h"
 
 #define FPU_FULL_ACCESS (0xFU << 20U)
+#define RESET_FLAGS (RCC_CSR_LPWRRSTF | RCC_CSR_WWDGRSTF | RCC_CSR_IWDGRSTF \
+                     | RCC_CSR_SFTRSTF | RCC_CSR_BORRSTF | RCC_CSR_PINRSTF | RCC_CSR_OBLRSTF)
 
 extern const uint32_t vector_table[];
 extern const uint32_t data_load[];
@@ -14,6 +16,15 @@ extern uint32_t bss_start[];
 extern uint32_t bss_end[];
 
 int main(void);
+
+platform_reset_info_t platform_read_reset_info(void)
+{
+    uint32_t csr = RCC->CSR;
+    RCC->CSR = csr | RCC_CSR_RMVF;
+    return (platform_reset_info_t){csr & RESET_FLAGS,
+                                   DBGMCU->IDCODE & DBGMCU_IDCODE_DEV_ID,
+                                   FLASH->OPTR};
+}
 
 /** @brief 在进入应用前配置核心并初始化 C 静态存储。 */
 _Noreturn void platform_reset(void)

@@ -5,6 +5,8 @@
 
 #define OSAL_STACK_WORDS    128U
 
+_Static_assert(configTICK_RATE_HZ == 1000U, "OSAL uptime requires one millisecond ticks");
+
 _Noreturn void osal_start(osal_task_fn_t task)
 {
     static StaticTask_t task_storage;
@@ -20,6 +22,11 @@ _Noreturn void osal_start(osal_task_fn_t task)
 void osal_delay_ticks(uint32_t ticks)
 {
     vTaskDelay(ticks);
+}
+
+uint32_t osal_uptime_ms(void)
+{
+    return xTaskGetTickCount();
 }
 
 /**

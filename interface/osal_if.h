@@ -17,4 +17,10 @@ _Noreturn void osal_start(osal_task_fn_t task);
  */
 void osal_delay_ticks(uint32_t ticks);
 
+/**
+ * @brief 读取调度器启动后的毫秒数，仅从任务调用。
+ * @return 运行时间，按 uint32_t 自然回绕。
+ */
+uint32_t osal_uptime_ms(void);
+
 #endif
