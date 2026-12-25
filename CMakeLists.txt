@@ -155,3 +155,18 @@ add_library(ctrl_proto STATIC module/ctrl_proto/ctrl_proto.c)
 target_include_directories(ctrl_proto PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/ctrl_proto")
 target_link_libraries(ctrl_proto PUBLIC xcan_interface PRIVATE lib)
 target_compile_options(ctrl_proto PRIVATE -Wall -Wextra -Werror)
+
+# CAN 后端由 XCAN_DEV_APP 选择：DevApp 为仅开发用的软件回环，其余在 M3 之前没有后端。
+if(XCAN_DEV_APP)
+    set(can_backend_source driver/bus/can_loopback.c)
+else()
+    set(can_backend_source driver/bus/can_none.c)
+endif()
+add_library(can_backend STATIC ${can_backend_source} driver/bus/can_timestamp.c)
+target_include_directories(can_backend PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(can_backend PUBLIC xcan_interface PRIVATE stm32g431)
+target_compile_options(can_backend PRIVATE -Wall -Wextra -Werror)
+
+target_sources(xcan_app PRIVATE app/fw/can_task.c app/fw/usb_can_link.c)
+# gs_usb 依赖 CAN 后端，链接顺序须在其后。
+target_link_libraries(xcan_app PRIVATE gs_usb ctrl_proto usb_cherry can_backend)

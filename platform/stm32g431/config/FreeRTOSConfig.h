@@ -9,7 +9,7 @@
 #define configTICK_RATE_HZ                     1000U
 #define configTICK_TYPE_WIDTH_IN_BITS          TICK_TYPE_WIDTH_32_BITS
 #define configUSE_PREEMPTION                   1
-#define configMAX_PRIORITIES                   2U
+#define configMAX_PRIORITIES                   3U
 #define configMINIMAL_STACK_SIZE               128U
 #define configMAX_TASK_NAME_LEN                8U
 #define configUSE_IDLE_HOOK                    0

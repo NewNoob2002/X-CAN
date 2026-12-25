@@ -3,20 +3,72 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
-#define OSAL_STACK_WORDS    128U
+/*
+ * 静态调用链最深约 300 B（arm-none-eabi-gcc -fcallgraph-info=su），另加带 FPU 的
+ * 异常帧与任务上下文约 200 B；两者都留出 25 % 以上余量，实板以高水位复核。
+ */
+#define SYSTEM_STACK_WORDS 192U
+#define CAN_STACK_WORDS    256U
 
 _Static_assert(configTICK_RATE_HZ == 1000U, "OSAL uptime requires one millisecond ticks");
+_Static_assert(configMAX_PRIORITIES > 2U, "system and CAN tasks need distinct priorities");
 
-_Noreturn void osal_start(osal_task_fn_t task)
+static TaskHandle_t s_handles[OSAL_TASK_COUNT];
+
+void osal_task_create(osal_task_id_t id, osal_task_fn_t task)
 {
-    static StaticTask_t task_storage;
-    _Alignas(portBYTE_ALIGNMENT) static StackType_t stack[OSAL_STACK_WORDS];
+    static StaticTask_t storage[OSAL_TASK_COUNT];
+    _Alignas(portBYTE_ALIGNMENT) static StackType_t system_stack[SYSTEM_STACK_WORDS];
+    _Alignas(portBYTE_ALIGNMENT) static StackType_t can_stack[CAN_STACK_WORDS];
+    static struct
+    {
+        char const * p_name;
+        StackType_t * p_stack;
+        uint32_t words;
+        UBaseType_t priority;
+    } const slots[OSAL_TASK_COUNT] = {
+        [OSAL_TASK_SYSTEM] = { "system", system_stack, SYSTEM_STACK_WORDS, tskIDLE_PRIORITY + 1U },
+        [OSAL_TASK_CAN] = { "can", can_stack, CAN_STACK_WORDS, tskIDLE_PRIORITY + 2U },
+    };
 
-    TaskHandle_t handle = xTaskCreateStatic(task, "system", OSAL_STACK_WORDS, NULL,
-                                           tskIDLE_PRIORITY + 1U, stack, &task_storage);
-    configASSERT(handle != NULL);
+    configASSERT((id < OSAL_TASK_COUNT) && (s_handles[id] == NULL));
+    s_handles[id] = xTaskCreateStatic(task, slots[id].p_name, slots[id].words, NULL,
+                                      slots[id].priority, slots[id].p_stack, &storage[id]);
+    configASSERT(s_handles[id] != NULL);
+}
+
+_Noreturn void osal_start(void)
+{
     vTaskStartScheduler();
     platform_halt();
+}
+
+void osal_notify_wait(uint32_t timeout_ms)
+{
+    TickType_t const ticks = (timeout_ms == OSAL_WAIT_FOREVER) ? portMAX_DELAY : timeout_ms;
+
+    (void)ulTaskNotifyTake(pdTRUE, ticks);
+}
+
+void osal_notify_from_isr(osal_task_id_t id)
+{
+    if ((id < OSAL_TASK_COUNT) && (s_handles[id] != NULL))
+    {
+        BaseType_t woken = pdFALSE;
+
+        vTaskNotifyGiveFromISR(s_handles[id], &woken);
+        portYIELD_FROM_ISR(woken);
+    }
+}
+
+void osal_critical_enter(void)
+{
+    taskENTER_CRITICAL();
+}
+
+void osal_critical_exit(void)
+{
+    taskEXIT_CRITICAL();
 }
 
 void osal_delay_until(uint32_t * p_release_ms, uint32_t period_ms)
@@ -29,9 +81,13 @@ uint32_t osal_uptime_ms(void)
     return xTaskGetTickCount();
 }
 
-uint32_t osal_stack_min_free_words(void)
+uint32_t osal_stack_min_free_words(osal_task_id_t id)
 {
-    return uxTaskGetStackHighWaterMark(NULL);
+    if ((id >= OSAL_TASK_COUNT) || (s_handles[id] == NULL))
+    {
+        return 0U;
+    }
+    return uxTaskGetStackHighWaterMark(s_handles[id]);
 }
 
 /**

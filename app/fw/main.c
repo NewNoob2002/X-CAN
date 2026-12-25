@@ -1,5 +1,7 @@
 #include "board_clock.h"
 #include "board_io.h"
+#include "can_task.h"
+#include "can_timestamp.h"
 #include "debounce.h"
 #include "led_policy.h"
 #include "osal_if.h"
@@ -10,10 +12,13 @@
 #define SYSTEM_PERIOD_MS 10U
 #define TERM_STABLE_SAMPLES 3U
 #define LOG_PERIOD_MS 1000U
-#define LOG_LINE_SIZE sizeof("boot reset=0x00000000 sysclk_hz=0000000000 source=HSE_PLL_144 dev_id=0x000 optr=0x00000000\r\n")
+/* 最长的日志行是状态行。 */
+#define LOG_LINE_SIZE sizeof("uptime_ms=4294967295 dropped=4294967295 term=1 stack_free_words=4294967295 can_stack_free_words=4294967295 usb_ready=1\r\n")
 
-_Static_assert(LOG_LINE_SIZE >= sizeof("uptime_ms=4294967295 dropped=4294967295 term=1 stack_free_words=4294967295\r\n"),
-               "Log buffer must fit the longest status line");
+_Static_assert(LOG_LINE_SIZE >= sizeof("boot reset=0x00000000 sysclk_hz=0000000000 source=HSE_PLL_144 dev_id=0x000 optr=0x00000000\r\n"),
+               "Log buffer must fit the boot line");
+_Static_assert(LOG_LINE_SIZE >= sizeof("usb_ready=1 changes=4294967295\r\n"),
+               "Log buffer must fit the USB line");
 
 static platform_reset_info_t reset_info;
 
@@ -80,7 +85,7 @@ static void log_boot(char * p_line)
 }
 
 /**
- * @brief 记录当前运行状态和系统任务的栈余量。
+ * @brief 记录当前运行状态和两个任务的栈余量。
  * @param p_line 单条日志的格式化缓冲。
  * @param now_ms 当前运行时间。
  * @param closed 终端开关去抖后的状态。
@@ -94,7 +99,34 @@ static void log_status(char * p_line, uint32_t now_ms, bool closed)
     p_end = append_text(p_end, " term=");
     *p_end++ = closed ? '1' : '0';
     p_end = append_text(p_end, " stack_free_words=");
-    p_end = append_number(p_end, osal_stack_min_free_words(), 10U, 1U);
+    p_end = append_number(p_end, osal_stack_min_free_words(OSAL_TASK_SYSTEM), 10U, 1U);
+    p_end = append_text(p_end, " can_stack_free_words=");
+    p_end = append_number(p_end, osal_stack_min_free_words(OSAL_TASK_CAN), 10U, 1U);
+
+    can_task_usb_state_t usb;
+    can_task_usb_state(&usb);
+    p_end = append_text(p_end, " usb_ready=");
+    *p_end++ = usb.ready ? '1' : '0';
+    p_end = append_text(p_end, "\r\n");
+    (void)uart_log_write(p_line, (uint32_t)(p_end - p_line));
+}
+
+/** @brief USB 可用状态变化时记录一行；10 ms 内的多次变化合并，但计数可见。 */
+static void log_usb_change(char * p_line, uint32_t * p_logged_changes)
+{
+    can_task_usb_state_t usb;
+
+    can_task_usb_state(&usb);
+    if (usb.changes == *p_logged_changes)
+    {
+        return;
+    }
+    *p_logged_changes = usb.changes;
+
+    char * p_end = append_text(p_line, "usb_ready=");
+    *p_end++ = usb.ready ? '1' : '0';
+    p_end = append_text(p_end, " changes=");
+    p_end = append_number(p_end, usb.changes, 10U, 1U);
     p_end = append_text(p_end, "\r\n");
     (void)uart_log_write(p_line, (uint32_t)(p_end - p_line));
 }
@@ -109,7 +141,9 @@ static void system_task(void * p_argument)
     char line[LOG_LINE_SIZE];
     debounce_t termination;
     led_policy_t leds;
-    led_policy_input_t const health = {.clock_fault = (board_clock_source() == HSI_16)};
+    led_policy_input_t health = {.clock_fault = (board_clock_source() == HSI_16)};
+    uint32_t usb_changes = 0U;
+    bool init_failure_logged = false;
     uint32_t release_ms = osal_uptime_ms();
     uint32_t last_log_ms = release_ms;
 
@@ -124,6 +158,16 @@ static void system_task(void * p_argument)
         /* 跳过错过的周期点，避免用同一时刻的读数补采样。 */
         uint32_t missed_ms = now_ms - release_ms;
         release_ms += missed_ms - (missed_ms % SYSTEM_PERIOD_MS);
+
+        can_task_usb_state_t usb;
+        can_task_usb_state(&usb);
+        if (usb.init_failed && !init_failure_logged)
+        {
+            /* USB 启动失败与时钟故障共用错误灯。 */
+            health.clock_fault = true;
+            init_failure_logged = uart_log_write("usb_init_failed\r\n",
+                                                 sizeof("usb_init_failed\r\n") - 1U);
+        }
         led_policy_update(&leds, now_ms, &health);
         if (debounce_update(&termination, board_termination_closed()))
         {
@@ -132,6 +176,12 @@ static void system_task(void * p_argument)
             p_end = append_text(p_end, "\r\n");
             (void)uart_log_write(line, (uint32_t)(p_end - line));
         }
+        log_usb_change(line, &usb_changes);
+        can_task_publish_health(&(can_task_health_t){
+            .uptime_ms = now_ms,
+            .log_dropped = uart_log_dropped_count(),
+            .termination_on = debounce_state(&termination),
+        });
 
         uint32_t since_log_ms = release_ms - last_log_ms;
         if (since_log_ms >= LOG_PERIOD_MS)
@@ -148,5 +198,9 @@ int main(void)
     board_clock_init();
     board_io_init();
     uart_log_init(platform_clock_hz());
-    osal_start(system_task);
+    can_timestamp_init(platform_clock_hz());
+    /* 时钟降级时 USB 保持关闭，其余功能照常运行。 */
+    can_task_create(reset_info.unique_id, board_clock_source() == HSE_PLL_144);
+    osal_task_create(OSAL_TASK_SYSTEM, system_task);
+    osal_start();
 }

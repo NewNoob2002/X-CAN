@@ -21,9 +21,13 @@ platform_reset_info_t platform_read_reset_info(void)
 {
     uint32_t csr = RCC->CSR;
     RCC->CSR = csr | RCC_CSR_RMVF;
-    return (platform_reset_info_t){csr & RESET_FLAGS,
-                                   DBGMCU->IDCODE & DBGMCU_IDCODE_DEV_ID,
-                                   FLASH->OPTR};
+    uint32_t const * const p_uid = (uint32_t const *)UID_BASE;
+    return (platform_reset_info_t){
+        .reset_flags = csr & RESET_FLAGS,
+        .device_id = DBGMCU->IDCODE & DBGMCU_IDCODE_DEV_ID,
+        .option_bytes = FLASH->OPTR,
+        .unique_id = {p_uid[0], p_uid[1], p_uid[2]},
+    };
 }
 
 /** @brief 在进入应用前配置核心并初始化 C 静态存储。 */

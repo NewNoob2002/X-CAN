@@ -20,14 +20,18 @@
   :source:
     - +:{lib,module}{,/**}
     - +:driver/bus
+    - +:app/fw
   :include:
     - +:{lib,module,interface}{,/**}
     - +:driver/bus
+    - +:app/fw
 
 :defines:
   :test:
     - TEST
     - HOST_UNIT_TEST
+    # CMock 为 osal_if.h 生成的桩会返回，须去掉 _Noreturn 限定。
+    - _Noreturn=
 
 :flags:
   :test:
@@ -41,6 +45,9 @@
   :mock_prefix: mock_
   :when_no_prototypes: :warn
   :enforce_strict_ordering: TRUE
+  # 同上：否则 CMock 把 _Noreturn void 当成有返回值。
+  :strippables:
+    - '_Noreturn'
   :plugins:
     - :ignore
     - :array

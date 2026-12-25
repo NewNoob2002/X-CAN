@@ -1089,6 +1089,14 @@ gs_usb_poll_can_event (gs_usb_t * p_gs,
 }
 
 uint32_t
+gs_usb_session (gs_usb_t const * p_gs)
+{
+    return (NULL != p_gs) ? atomic_load_explicit(&p_gs->session_id,
+                                                 memory_order_relaxed)
+                          : 0U;
+}
+
+uint32_t
 gs_usb_rejected_frame_count (gs_usb_t const * p_gs)
 {
     uint32_t count = 0U;

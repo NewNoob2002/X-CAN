@@ -150,6 +150,13 @@ bool gs_usb_poll_can_event (gs_usb_t * p_gs,
                             uint32_t * p_length);
 
 /**
+ * @brief 查询会话编号；每应用一次启停请求递增，可据此识别跨重启滞留的帧。
+ *
+ * @param p_gs 协议实例指针；为 NULL 时返回 0。
+ */
+uint32_t gs_usb_session (gs_usb_t const * p_gs);
+
+/**
  * @brief 查询累计拒绝的非法主机帧数。可在任意上下文调用。
  *
  * @param p_gs 协议实例指针；为 NULL 时返回 0。

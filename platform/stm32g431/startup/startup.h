@@ -8,10 +8,11 @@ typedef struct
     uint32_t reset_flags;
     uint32_t device_id;
     uint32_t option_bytes;
+    uint32_t unique_id[3]; /* 96 位 UID */
 } platform_reset_info_t;
 
 /**
- * @brief 读取复位标志、器件 ID 和选项字节，随后清除复位标志。
+ * @brief 读取复位标志、器件 ID、唯一 ID 和选项字节，随后清除复位标志。
  * @return 启动时的寄存器快照。
  */
 platform_reset_info_t platform_read_reset_info(void);
