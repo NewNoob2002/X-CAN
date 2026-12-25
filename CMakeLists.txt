@@ -1,0 +1,83 @@
+cmake_minimum_required(VERSION 3.22)
+project(x_can LANGUAGES C ASM)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+option(XCAN_DEV_APP "Link the development App at the hardware reset address" OFF)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+set(platform_dir "${CMAKE_CURRENT_SOURCE_DIR}/platform/stm32g431")
+set(freertos_dir "${CMAKE_CURRENT_SOURCE_DIR}/middleware/freertos")
+set(linker_dir "${platform_dir}/linker")
+set(size_check "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_size.py")
+
+add_library(stm32g431 INTERFACE)
+target_compile_definitions(stm32g431 INTERFACE STM32G431xx)
+target_include_directories(stm32g431 SYSTEM INTERFACE
+    "${platform_dir}/cmsis/core/Include"
+    "${platform_dir}/cmsis/device/Include"
+)
+target_include_directories(stm32g431 INTERFACE "${platform_dir}/startup")
+
+add_library(stm32g431_ll INTERFACE)
+target_link_libraries(stm32g431_ll INTERFACE stm32g431)
+target_include_directories(stm32g431_ll SYSTEM INTERFACE "${platform_dir}/ll/Inc")
+
+add_library(stm32g431_startup OBJECT
+    "${platform_dir}/startup/startup.c"
+    "${platform_dir}/startup/vectors.S"
+)
+target_link_libraries(stm32g431_startup PRIVATE stm32g431_ll)
+target_compile_options(stm32g431_startup PRIVATE -Wall -Wextra -Werror
+    $<$<COMPILE_LANGUAGE:C>:-mgeneral-regs-only>
+)
+
+add_library(freertos STATIC
+    "${freertos_dir}/tasks.c"
+    "${freertos_dir}/list.c"
+    "${freertos_dir}/portable/GCC/ARM_CM4F/port.c"
+)
+target_include_directories(freertos SYSTEM PUBLIC
+    "${freertos_dir}/include"
+    "${freertos_dir}/portable/GCC/ARM_CM4F"
+)
+target_include_directories(freertos PUBLIC "${platform_dir}/config")
+target_link_libraries(freertos PUBLIC stm32g431)
+
+add_library(xcan_interface INTERFACE)
+target_include_directories(xcan_interface INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/interface")
+
+add_library(osal STATIC osal/osal.c)
+target_link_libraries(osal PUBLIC xcan_interface PRIVATE freertos)
+target_compile_options(osal PRIVATE -Wall -Wextra -Werror)
+
+function(xcan_image target source layout flash_kib)
+    set(script "${linker_dir}/${layout}.ld")
+    set(map_file "${CMAKE_CURRENT_BINARY_DIR}/${target}.map")
+
+    add_executable(${target} "${source}" $<TARGET_OBJECTS:stm32g431_startup>)
+    set_target_properties(${target} PROPERTIES SUFFIX ".elf")
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    target_link_options(${target} PRIVATE -nostartfiles
+        "LINKER:--gc-sections,-L,${linker_dir},-T,${script},-Map,${map_file}"
+    )
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS
+        "${script}" "${linker_dir}/image.ld" "${size_check}"
+    )
+    add_custom_command(TARGET ${target} POST_BUILD
+        BYPRODUCTS "${map_file}"
+        COMMAND Python3::Interpreter "${size_check}" "${CMAKE_OBJDUMP}"
+            $<TARGET_FILE:${target}> --flash-kib "${flash_kib}" ${ARGN}
+        VERBATIM
+    )
+endfunction()
+
+if(XCAN_DEV_APP)
+    xcan_image(xcan_app app/fw/main.c app_dev 62 --ram-kib 26)
+else()
+    xcan_image(xcan_boot app/boot/main.c boot 40)
+    xcan_image(xcan_app app/fw/main.c app 62 --ram-kib 26 --flash-reserved 512)
+endif()
+target_link_libraries(xcan_app PRIVATE osal)

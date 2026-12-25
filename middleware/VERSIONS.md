@@ -1,0 +1,10 @@
+# 固件第三方依赖
+
+| 组件 | 官方上游 | 标签 | 提交 SHA |
+| --- | --- | --- | --- |
+| Arm CMSIS-Core | https://github.com/ARM-software/CMSIS_5 | `5.9.0` | `2b7495b8535bdcb306dac29b9ded4cfb679d7e5c` |
+| STM32G4 CMSIS Device | https://github.com/STMicroelectronics/cmsis-device-g4 | `v1.2.5` | `84d8c1d2e301e873bccd9f4b9a544f1930f66d42` |
+| STM32G4 LL Cortex | https://github.com/STMicroelectronics/stm32g4xx-hal-driver | `v1.2.5` | `d69997c6dcdc2d672afae31fee03713fb033c4a8` |
+| FreeRTOS Kernel | https://github.com/FreeRTOS/FreeRTOS-Kernel | `V11.1.0` | `dbf70559b27d39c1fdb68dfb9a32140b6a6777a0` |
+
+各目录保留上游许可证与 M0 所需文件。STM32G4 LL 使用 Cortex 头文件，FreeRTOS 使用任务调度器、链表及 GCC/ARM_CM4F 移植。
