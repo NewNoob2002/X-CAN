@@ -81,10 +81,11 @@ Zephyr 已由用户排除。
 | 复杂度 | Trade-off：驱动与抓包支持都要自己做 | Good：上位机完成前就能测试固件 |
 
 - 接口 0：gs_usb，收发、位时序、错误状态、硬件时间戳。
-- 接口 1：X-CAN 控制，错误注入、终端状态、设备信息、进入 Boot。
+- 接口 1：X-CAN 控制，错误注入、终端状态、设备信息、进入 Boot。只用控制传输，没有端点，因此不会被 gs_usb 驱动绑定。
+- 控制请求在 USB 中断内校验并应答；启停 CAN 只登记最新请求，由 CAN 所有者任务执行。
 - 以上为 App 的接口。Boot 使用独立的 USB 接口，提供升级、恢复和配置读写。
 - Windows 通过 MS OS 2.0 描述符自动使用 WinUSB。
-- USB VID/PID 尚未确定（`UNKNOWN`）：Linux 免配置识别依赖内核驱动内的 ID 表，公开发布前须取得合法 ID。
+- 开发阶段使用 pid.codes 测试 ID `1209:0001`，Linux 需手动绑定 gs_usb 驱动。该 ID 不得随产品发布，公开发布前须取得正式 ID。
 - 全速 USB 每毫秒约 19 个批量包，低于 1 Mbit/s 全空帧的约 21 帧/ms。
   该极端情况允许丢帧，但必须计数上报；带数据的正常满载不受影响，需实测。
 
@@ -102,10 +103,10 @@ module/              can_stream  can_diag  inject  gs_usb  ctrl_proto
                      fw_update  boot_policy  health
 interface/           can_if.h  pulse_if.h  usb_if.h  flash_if.h
                      time_if.h  led_if.h  osal_if.h
-driver/bus/          fdcan  tim_pulse  usb_cherry  flash  iwdg  uart_log
+driver/bus/          fdcan  tim_pulse  usb_cherry  flash  crc  iwdg  uart_log
 bsp/                 引脚、时钟树、安全态、LED、终端检测
 osal/                FreeRTOS 包装
-lib/                 环形缓冲、CRC、字节序
+lib/                 环形缓冲、去抖、字节序
 platform/stm32g431/  cmsis  ll  startup  linker  config
 middleware/          freertos  cherryusb  mcuboot
 tests/  tools/  docs/  host/
@@ -117,6 +118,7 @@ tests/  tools/  docs/  host/
 - 自有代码中只有 `osal` 可直接包含 FreeRTOS 头文件，`app` 不得包含 LL 或 CMSIS 头文件。
 - `#include` 的目标必须是字符串字面量或尖括号路径，禁止使用宏指定头文件。
 - `FreeRTOSConfig.h`、`usb_config.h` 放 `platform/stm32g431/config/`，因为 middleware 只能依赖 platform。
+- 固件的 CRC-32 使用 G4 硬件 CRC 单元（M4 引入），不另写软件实现。
 - 没有 `driver/device`：收发器只有一个待机引脚，由 bsp 处理。
 - App 启动时 HSE 或 PLL 失败则维持 HSI16，点亮错误灯，禁止启用 CAN 和 USB。成功切换后启用 CSS，运行中的 HSE 故障通过 NMI 进入安全停机。
 - App 和 Boot 的复位入口按 ES0431 §2.2.7 在使用栈或写 SRAM 前分别预读 SRAM1、SRAM2 和 CCM SRAM。本板关闭 SRAM 奇偶校验；复位入口检测到校验开启时直接进入无栈安全停机。
