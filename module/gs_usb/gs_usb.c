@@ -536,8 +536,8 @@ gs_usb_on_control (gs_usb_t * p_gs,
     {
         case GS_USB_BREQ_HOST_FORMAT:
         {
+            /* wValue 不校验：Linux 传 1，Python gs_usb 库对 DEVICE_CONFIG 传 0。 */
             if (p_request->device_to_host
-                || (1U != p_request->value)
                 || (GS_LEN_HOST_FORMAT != p_request->length))
             {
                 return false;
@@ -549,7 +549,6 @@ gs_usb_on_control (gs_usb_t * p_gs,
         case GS_USB_BREQ_DEVICE_CONFIG:
         {
             if (!p_request->device_to_host
-                || (1U != p_request->value)
                 || (GS_LEN_DEVICE_CONFIG != p_request->length))
             {
                 return false;
@@ -717,9 +716,7 @@ gs_usb_on_ready (gs_usb_t * p_gs, bool ready)
 
         memset(&stop_req, 0, sizeof(stop_req));
         stop_req.b_start = false;
-        /* USB 断开或复位后清除旧主机暂存的位时序，防止重枚举后误用。 */
-        p_gs->b_has_nominal = false;
-        p_gs->b_has_data    = false;
+        /* 保留已暂存的位时序：Python gs_usb 库先设位时序，再复位 USB，然后启动。 */
         publish_pending_request(p_gs, &stop_req);
     }
 }
@@ -827,7 +824,13 @@ gs_usb_submit_host_frame (gs_usb_t * p_gs,
 
     bool b_fd_enabled = (0U != (active & ACTIVE_FLAG_FD));
 
-    if ((GS_USB_FRAME_LEN_CLASSIC != length) && (GS_USB_FRAME_LEN_FD != length))
+    /* Python gs_usb 库在启用时间戳后，下发帧也带 4 字节时间戳，其内容忽略。 */
+    bool b_classic_len = (GS_USB_FRAME_LEN_CLASSIC == length)
+                         || (GS_USB_FRAME_LEN_CLASSIC_TS == length);
+    bool b_fd_len      = (GS_USB_FRAME_LEN_FD == length)
+                         || (GS_USB_FRAME_LEN_FD_TS == length);
+
+    if (!b_classic_len && !b_fd_len)
     {
         increment_rejected_count(p_gs);
         return GS_USB_TX_REJECTED;
@@ -873,7 +876,7 @@ gs_usb_submit_host_frame (gs_usb_t * p_gs,
         if (!b_fd_enabled
             || b_is_rtr
             || (can_dlc > 15U)
-            || (GS_USB_FRAME_LEN_FD != length))
+            || !b_fd_len)
         {
             increment_rejected_count(p_gs);
             return GS_USB_TX_REJECTED;
@@ -908,10 +911,10 @@ gs_usb_submit_host_frame (gs_usb_t * p_gs,
         }
 
         /*
-         * 经典模式下主机帧必须为 20 字节；FD 模式下 Linux gs_usb 驱动对经典帧
-         * 仍按 hf_size_tx=76 字节发送，因此兼容 20 与 76 两种合法长度。
+         * 经典模式只接受经典帧长；FD 模式下 Linux gs_usb 驱动对经典帧
+         * 仍按 hf_size_tx=76 字节发送，因此两种帧长都接受。
          */
-        if (!b_fd_enabled && (GS_USB_FRAME_LEN_CLASSIC != length))
+        if (!b_fd_enabled && !b_classic_len)
         {
             increment_rejected_count(p_gs);
             return GS_USB_TX_REJECTED;

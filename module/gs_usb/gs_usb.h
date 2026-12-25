@@ -98,8 +98,8 @@ bool gs_usb_on_control (gs_usb_t * p_gs,
 /**
  * @brief 处理 USB 可用状态变化。
  *
- * 在 USB 中断上下文执行。ready 为 false 时清除已暂存的位时序并登记停止请求，
- * 等同于收到停止命令。
+ * 在 USB 中断上下文执行。ready 为 false 时登记停止请求，等同于收到停止命令；
+ * 已暂存的位时序保留，供主机复位 USB 后直接启动。
  *
  * @param[in,out] p_gs 协议实例指针；为 NULL 时忽略。
  * @param ready true 表示已配置且未挂起；false 表示断开、复位或挂起。

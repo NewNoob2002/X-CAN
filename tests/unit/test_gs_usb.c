@@ -348,15 +348,13 @@ void test_host_format_accepts_le_magic_and_rejects_invalid_cases (void)
     TEST_ASSERT_FALSE(gs_usb_on_control(&gs, &req, be_magic, NULL));
     TEST_ASSERT_FALSE(gs_usb_on_control(&gs, &req, bad_magic, NULL));
 
-    /* 方向错误（IN）、wValue 错误（0/2）、长度错误（0/3/5）、接口号错误、空指针。 */
+    /* 方向错误（IN）、长度错误（0/3/5）、接口号错误、空指针。 */
     req = make_ctrl_req(BREQ_HOST_FORMAT, 1U, 4U, true);
     TEST_ASSERT_FALSE(gs_usb_on_control(&gs, &req, le_magic, &out_len));
 
+    /* wValue 不参与校验。 */
     req = make_ctrl_req(BREQ_HOST_FORMAT, 0U, 4U, false);
-    TEST_ASSERT_FALSE(gs_usb_on_control(&gs, &req, le_magic, NULL));
-
-    req = make_ctrl_req(BREQ_HOST_FORMAT, 2U, 4U, false);
-    TEST_ASSERT_FALSE(gs_usb_on_control(&gs, &req, le_magic, NULL));
+    TEST_ASSERT_TRUE(gs_usb_on_control(&gs, &req, le_magic, NULL));
 
     req = make_ctrl_req(BREQ_HOST_FORMAT, 1U, 3U, false);
     TEST_ASSERT_FALSE(gs_usb_on_control(&gs, &req, le_magic, NULL));
@@ -396,14 +394,13 @@ void test_device_config_exact_wire_bytes_and_invalid_cases (void)
     TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, buf, sizeof(expected));
     TEST_ASSERT_EQUAL_HEX8(0xAAU, buf[12]);
 
-    /* 方向错、wValue 错、长度错、空指针。 */
-    req = make_ctrl_req(BREQ_DEVICE_CONFIG, 1U, 12U, false);
-    TEST_ASSERT_FALSE(gs_usb_on_control(&gs, &req, buf, &out_len));
-
+    /* Python gs_usb 库传 wValue=0。 */
     req = make_ctrl_req(BREQ_DEVICE_CONFIG, 0U, 12U, true);
-    TEST_ASSERT_FALSE(gs_usb_on_control(&gs, &req, buf, &out_len));
+    TEST_ASSERT_TRUE(gs_usb_on_control(&gs, &req, buf, &out_len));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, buf, sizeof(expected));
 
-    req = make_ctrl_req(BREQ_DEVICE_CONFIG, 2U, 12U, true);
+    /* 方向错、长度错、空指针。 */
+    req = make_ctrl_req(BREQ_DEVICE_CONFIG, 1U, 12U, false);
     TEST_ASSERT_FALSE(gs_usb_on_control(&gs, &req, buf, &out_len));
 
     req = make_ctrl_req(BREQ_DEVICE_CONFIG, 1U, 11U, true);
@@ -1074,15 +1071,10 @@ void test_stop_then_start_coalesces_into_restart_and_on_ready_false_stops (void)
                               gs_usb_submit_host_frame(&gs, dummy_frame, sizeof(dummy_frame)));
     }
 
-    /* USB 断开（on_ready(false)）等同于登记停止并清除已暂存的位时序。 */
+    /* USB 断开（on_ready(false)）等同于登记停止。 */
     gs_usb_on_ready(&gs, false);
     can_stop_Expect();
     gs_usb_process_control(&gs);
-
-    /* 重新就绪后不重发 BITTIMING 直接 START 必须 STALL。 */
-    gs_usb_on_ready(&gs, true);
-    can_capabilities_ExpectAndReturn(&FULL_CAPS);
-    TEST_ASSERT_FALSE(gs_usb_on_control(&gs, &mode_req, start_buf, NULL));
 }
 
 void test_isr_preemption_during_copy_and_during_can_start (void)
@@ -1391,7 +1383,7 @@ void test_host_frame_rejection_rules_and_counter (void)
     /* 11. 各类非法长度。 */
     {
         uint8_t big_buf[128];
-        uint32_t const bad_lens[] = { 0U, 11U, 12U, 19U, 21U, 24U, 64U, 75U, 77U, 80U, 128U };
+        uint32_t const bad_lens[] = { 0U, 11U, 12U, 19U, 21U, 23U, 25U, 64U, 75U, 76U, 77U, 80U, 81U, 128U };
         size_t i = 0U;
 
         memset(big_buf, 0, sizeof(big_buf));
@@ -1659,6 +1651,55 @@ void test_device_to_host_four_frame_lengths_and_all_fd_dlcs (void)
         g_has_mock_event = false;
         TEST_ASSERT_FALSE(gs_usb_poll_can_event(&gs, out, 80U, &out_len));
     }
+}
+
+/* Python gs_usb 库的顺序：设位时序、复位 USB、启动，然后发送带时间戳长度的帧。 */
+void test_python_host_reset_before_start_and_timestamped_host_frames (void)
+{
+    gs_usb_t gs;
+    usb_control_request_t bt_req   = make_ctrl_req(BREQ_BITTIMING, 0U, 20U, false);
+    usb_control_request_t mode_req = make_ctrl_req(BREQ_MODE, 0U, 8U, false);
+    uint8_t bt_buf[20];
+    uint8_t start[8] = { 0x01U, 0x00U, 0x00U, 0x00U, 0x10U, 0x00U, 0x00U, 0x00U };
+    uint8_t const wire[24] = {
+        0x00U, 0x00U, 0x00U, 0x00U,
+        0x21U, 0x03U, 0x00U, 0x00U,
+        0x02U, 0x00U, 0x00U, 0x00U,
+        0xDEU, 0xADU, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0xFFU, 0xFFU, 0xFFU, 0xFFU /* 时间戳，忽略 */
+    };
+    uint8_t fd_wire[80] = { 0U };
+
+    gs_usb_init(&gs);
+    memcpy(bt_buf, VALID_NOMINAL_BT, sizeof(bt_buf));
+    can_capabilities_ExpectAndReturn(&FULL_CAPS);
+    TEST_ASSERT_TRUE(gs_usb_on_control(&gs, &bt_req, bt_buf, NULL));
+
+    gs_usb_on_ready(&gs, false);
+    gs_usb_on_ready(&gs, true);
+
+    can_capabilities_ExpectAndReturn(&FULL_CAPS);
+    TEST_ASSERT_TRUE(gs_usb_on_control(&gs, &mode_req, start, NULL));
+    can_start_ExpectAndReturn(&EXPECTED_CLASSIC_CFG, true);
+    gs_usb_process_control(&gs);
+
+    can_send_Stub(stub_can_send_backpressure);
+    TEST_ASSERT_EQUAL_INT(GS_USB_TX_OK,
+                          gs_usb_submit_host_frame(&gs, wire, sizeof(wire)));
+    TEST_ASSERT_EQUAL_HEX32(0x321U, g_last_sent_frame.id);
+    TEST_ASSERT_EQUAL_UINT8(2U, g_last_sent_frame.length);
+    TEST_ASSERT_EQUAL_HEX8(0xDEU, g_last_sent_frame.data[0]);
+
+    start_channel_fd(&gs, true);
+    can_send_Stub(stub_can_send_backpressure);
+    fd_wire[8]  = 15U;
+    fd_wire[10] = 0x02U; /* GS_CAN_FLAG_FD */
+    fd_wire[75] = 0x5AU;
+    fd_wire[76] = 0xFFU;
+    TEST_ASSERT_EQUAL_INT(GS_USB_TX_OK,
+                          gs_usb_submit_host_frame(&gs, fd_wire, sizeof(fd_wire)));
+    TEST_ASSERT_EQUAL_UINT8(64U, g_last_sent_frame.length);
+    TEST_ASSERT_EQUAL_HEX8(0x5AU, g_last_sent_frame.data[63]);
 }
 
 void test_overflow_flag_reported_once_per_rx_dropped_increase (void)
