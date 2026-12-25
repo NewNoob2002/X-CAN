@@ -111,3 +111,37 @@ else()
 endif()
 target_include_directories(xcan_app PRIVATE "${platform_dir}/startup")
 target_link_libraries(xcan_app PRIVATE osal uart_log led_policy lib)
+
+# CherryUSB 只编译设备核心和 fsdev 端口；vendor 源不加 -Werror。
+set(cherryusb_dir "${CMAKE_CURRENT_SOURCE_DIR}/middleware/cherryusb")
+add_library(cherryusb STATIC
+    "${cherryusb_dir}/core/usbd_core.c"
+    "${cherryusb_dir}/port/fsdev/usb_dc_fsdev.c"
+)
+target_include_directories(cherryusb SYSTEM PUBLIC
+    "${cherryusb_dir}/common"
+    "${cherryusb_dir}/core"
+)
+target_include_directories(cherryusb PUBLIC "${platform_dir}/config")
+target_include_directories(cherryusb PRIVATE "${platform_dir}/startup")
+target_compile_options(cherryusb PRIVATE
+    -include "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus/usb_assert.h"
+)
+
+add_library(usb_cherry STATIC
+    driver/bus/usb_cherry.c
+    driver/bus/usb_descriptors.c
+    driver/bus/usb_setup_filter.c
+)
+target_include_directories(usb_cherry PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_include_directories(usb_cherry PRIVATE "${platform_dir}/startup")
+target_link_libraries(usb_cherry PUBLIC xcan_interface PRIVATE cherryusb stm32g431)
+target_compile_options(usb_cherry PRIVATE -Wall -Wextra -Werror)
+# 上游缺陷由 usb_cherry.c 中的 __wrap_ 函数处理，链接使用者必须带上这些选项。
+target_link_options(usb_cherry INTERFACE
+    "LINKER:--wrap=usbd_ep_set_stall"
+    "LINKER:--wrap=usbd_ep_clear_stall"
+    "LINKER:--wrap=usbd_ep_is_stalled"
+    "LINKER:--wrap=usbd_event_ep0_setup_complete_handler"
+    "LINKER:--wrap=usbd_event_ep_out_complete_handler"
+)

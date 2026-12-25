@@ -19,8 +19,10 @@
     - +:tests/unit/**
   :source:
     - +:{lib,module}{,/**}
+    - +:driver/bus
   :include:
     - +:{lib,module,interface}{,/**}
+    - +:driver/bus
 
 :defines:
   :test:
