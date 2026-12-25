@@ -30,12 +30,13 @@ typedef struct
     /**
      * 处理一个厂商请求。OUT 请求在数据收齐后调用，p_data 含 length 字节。
      * IN 请求向 p_data 写入不超过 min(length, USB_CONTROL_DATA_MAX) 字节，并置 *p_length。
-     * 返回 false 时以 STALL 拒绝。
+     * 返回 false 时以 STALL 拒绝；length 大于 0 的 IN 请求若返回 0 字节，同样以 STALL 拒绝。
      */
     bool (*on_control)(usb_control_request_t const * p_request, uint8_t * p_data, uint32_t * p_length);
     /**
      * 可用状态变化。已配置且未挂起时为 true；复位、断开、取消配置和挂起时为 false。
-     * 变为 false 时未完成的批量传输全部作废，缓冲归还调用方，不再有对应的完成回调。
+     * 没有 VBUS 检测，拔线表现为挂起。
+     * 变为 false 时未完成的批量传输全部作废（主机可能已收发其中一部分），缓冲归还调用方，不再有对应的完成回调。
      */
     void (*on_ready)(bool ready);
     /** usb_bulk_receive() 的一次传输结束，length 为实收字节数。 */
@@ -53,7 +54,7 @@ bool usb_init(usb_callbacks_t const * p_callbacks);
 
 /**
  * @brief 开始接收一次主机传输，仅限任务上下文，且只有一个调用者。
- *        未调用时端点保持 NAK，由此形成反压。
+ *        未调用时端点保持 NAK，由此形成反压。端点被主机 halt 时仍可调用，清除后继续；发送同理。
  * @param p_data 接收缓冲，完成或 on_ready(false) 前归驱动所有。
  * @param capacity 容量，须为 64 的倍数且不超过 USB_BULK_TRANSFER_MAX。
  * @return 未就绪、已有接收未完成或参数无效时返回 false，不接管缓冲。
