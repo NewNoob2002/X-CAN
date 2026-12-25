@@ -129,7 +129,8 @@ tests/  tools/  docs/  host/
 | --- | --- |
 | TIM2 注入结束 | 硬件单脉冲已结束输出，仅上锁并记录；不调用 RTOS |
 | FDCAN | 取空 FIFO、附时间戳、写入环形缓冲、通知任务 |
-| USB | 端点处理，通知任务 |
+| USB（优先级 6） | 端点处理、控制请求应答，通知任务 |
+| TIM3（优先级 10） | 1 MHz 时间戳的溢出扩展，不调用 RTOS |
 | USART1 | 发送调试日志，不调用 RTOS |
 | SysTick / PendSV | RTOS |
 
@@ -138,6 +139,15 @@ tests/  tools/  docs/  host/
 | usb_tx | USB 数据端点的唯一发送者，从环形缓冲取帧 |
 | can_ctrl | CAN 发送、启停、位时序、诊断、注入；FDCAN 与 TIM2 的唯一所有者 |
 | system | LED、终端去抖、健康检查与喂狗 |
+
+M2 现状：
+
+- 只有 can 任务（即上表的 can_ctrl）和优先级较低的 system 任务。can 任务同时处理主机→CAN 和 CAN→主机，两个方向是 `app/fw/usb_can_link.c` 中的独立函数，M3 再拆出 usb_tx。
+- `usb_init()` 在 can 任务内调用，且仅当时钟为 HSE_PLL_144。无事可做时任务阻塞等待通知；帧暂时提交不了时 1 ms 后重试。
+- 中断回调直接改写收发归属标志，任务用 `taskENTER_CRITICAL` 读改；该临界区也会屏蔽优先级 5，只含最多 128 字节的复制。
+- CAN 后端：DevApp 为仅开发用的软件回环（`driver/bus/can_loopback.c`，必须带 LOOPBACK 启动）；Debug、Release 暂无后端（`can_none.c`），gs_usb 拒绝启动。
+- 时间戳用 TIM3（`can_timestamp.c`），M3 可直接作 FDCAN 外部时间戳源（RM0440 §44.3.4、§44.4.8 TSS=10）。TIM2 保留给注入。位时序基准时钟暂报 48 MHz，M3 最终确定。
+- USB 设备栈为 CherryUSB v1.6.1（vendor 文件未改）。其挂起/取消配置事件缺失和部分控制请求缺陷由 `driver/bus/usb_cherry.c` 处理，其中五个函数用链接器 `--wrap` 替换；升级版本时必须逐项复核，并确认替换仍生效。
 
 - 所有任务、队列、缓冲静态分配，不使用堆。
 - 接收缓冲满时丢弃新帧、计数加一并上报，不静默丢失。
