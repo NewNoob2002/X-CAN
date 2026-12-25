@@ -113,6 +113,9 @@ tests/  tools/  docs/  host/
 
 - 方向：`app → module → interface ← driver/bus、bsp → platform`。
 - `module` 不得出现寄存器、LL 或 FreeRTOS 头文件，全部可在电脑上测试。
+- `arch_lint` 检查 `#include`。`driver/bus` 与 `bsp` 不得互相包含，不同 `module` 功能目录之间不得互相包含，`app/fw` 与 `app/boot` 不得互相包含。
+- 自有代码中只有 `osal` 可直接包含 FreeRTOS 头文件，`app` 不得包含 LL 或 CMSIS 头文件。
+- `#include` 的目标必须是字符串字面量或尖括号路径，禁止使用宏指定头文件。
 - `FreeRTOSConfig.h`、`usb_config.h` 放 `platform/stm32g431/config/`，因为 middleware 只能依赖 platform。
 - 没有 `driver/device`：收发器只有一个待机引脚，由 bsp 处理。
 

@@ -4,6 +4,8 @@ project(x_can LANGUAGES C ASM)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_C_FLAGS_DEBUG "-Og -g3")
+set(CMAKE_C_FLAGS_RELEASE "-Os -DNDEBUG")
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(XCAN_DEV_APP "Link the development App at the hardware reset address" OFF)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -12,6 +14,12 @@ set(platform_dir "${CMAKE_CURRENT_SOURCE_DIR}/platform/stm32g431")
 set(freertos_dir "${CMAKE_CURRENT_SOURCE_DIR}/middleware/freertos")
 set(linker_dir "${platform_dir}/linker")
 set(size_check "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_size.py")
+
+add_custom_target(arch_lint ALL
+    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tools/arch_lint.py"
+        --root "${CMAKE_CURRENT_SOURCE_DIR}"
+    VERBATIM
+)
 
 add_library(stm32g431 INTERFACE)
 target_compile_definitions(stm32g431 INTERFACE STM32G431xx)
@@ -53,11 +61,16 @@ add_library(osal STATIC osal/osal.c)
 target_link_libraries(osal PUBLIC xcan_interface PRIVATE freertos)
 target_compile_options(osal PRIVATE -Wall -Wextra -Werror)
 
+add_library(lib STATIC lib/byte_order.c)
+target_include_directories(lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/lib")
+target_compile_options(lib PRIVATE -Wall -Wextra -Werror)
+
 function(xcan_image target source layout flash_kib)
     set(script "${linker_dir}/${layout}.ld")
     set(map_file "${CMAKE_CURRENT_BINARY_DIR}/${target}.map")
 
     add_executable(${target} "${source}" $<TARGET_OBJECTS:stm32g431_startup>)
+    add_dependencies(${target} arch_lint)
     set_target_properties(${target} PROPERTIES SUFFIX ".elf")
     target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
     target_link_options(${target} PRIVATE -nostartfiles
