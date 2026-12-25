@@ -76,7 +76,7 @@ typedef struct
     can_state_t state;
     uint32_t rx_errors;
     uint32_t tx_errors;
-    uint32_t rx_dropped; /* 启动至今因缓冲满而丢弃的接收事件数 */
+    uint32_t rx_dropped; /* 最近一次 can_start() 至今因缓冲满而丢弃的接收事件数 */
 } can_status_t;
 
 typedef enum

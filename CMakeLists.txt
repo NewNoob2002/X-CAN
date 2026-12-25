@@ -145,3 +145,13 @@ target_link_options(usb_cherry INTERFACE
     "LINKER:--wrap=usbd_event_ep0_setup_complete_handler"
     "LINKER:--wrap=usbd_event_ep_out_complete_handler"
 )
+
+add_library(gs_usb STATIC module/gs_usb/gs_usb.c)
+target_include_directories(gs_usb PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/gs_usb")
+target_link_libraries(gs_usb PUBLIC xcan_interface PRIVATE lib)
+target_compile_options(gs_usb PRIVATE -Wall -Wextra -Werror)
+
+add_library(ctrl_proto STATIC module/ctrl_proto/ctrl_proto.c)
+target_include_directories(ctrl_proto PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/ctrl_proto")
+target_link_libraries(ctrl_proto PUBLIC xcan_interface PRIVATE lib)
+target_compile_options(ctrl_proto PRIVATE -Wall -Wextra -Werror)
