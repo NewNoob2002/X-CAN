@@ -43,6 +43,8 @@ sudo ip link set can0 up type can bitrate 500000 loopback on
 
 Windows 按 MS OS 2.0 描述符自动使用 WinUSB（未实测）。
 
+## 主机测试
+
 主机测试需要原生 GCC、Ruby ≥ 3.0 和 Ceedling 1.2.3。请在仓库根目录运行以下命令。
 
 ```sh
