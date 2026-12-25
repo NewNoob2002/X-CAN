@@ -1,0 +1,59 @@
+---
+:project:
+  :name: xcan_host_tests
+  :which_ceedling: gem
+  :ceedling_version: 1.2.3
+  :build_root: build/ceedling
+  :test_file_prefix: test_
+  :use_mocks: TRUE
+  :use_test_preprocessor: :none
+  :use_backtrace: :simple
+  :compile_threads: :auto
+  :test_threads: :auto
+  :release_build: FALSE
+  :default_tasks:
+    - test:all
+
+:paths:
+  :test:
+    - +:tests/unit/**
+  :source:
+    - +:{lib,module}{,/**}
+  :include:
+    - +:{lib,module,interface}{,/**}
+
+:defines:
+  :test:
+    - TEST
+    - HOST_UNIT_TEST
+
+:flags:
+  :test:
+    :compile:
+      - -std=c11
+      - -Wall
+      - -Wextra
+      - -Werror
+
+:cmock:
+  :mock_prefix: mock_
+  :when_no_prototypes: :warn
+  :enforce_strict_ordering: TRUE
+  :plugins:
+    - :ignore
+    - :array
+    - :callback
+    - :return_thru_ptr
+
+:sanitize:
+  :sanitizers:
+    - :address
+    - :undefined
+  :test_builds: TRUE
+  :fail_build: TRUE
+
+:plugins:
+  :enabled:
+    - report_tests_pretty_stdout
+    - sanitize
+...
