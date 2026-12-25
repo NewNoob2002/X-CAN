@@ -86,7 +86,9 @@ def commander(work, commands, serial, dry_run):
     result = subprocess.run(args, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
                             timeout=COMMANDER_TIMEOUT_S)
-    if result.returncode != 0 or COMMANDER_FAILURE.search(result.stdout):
+    diagnostic_lines = (line for line in result.stdout.splitlines()
+                        if line != "J-Link Commander will now exit on Error")
+    if result.returncode != 0 or any(COMMANDER_FAILURE.search(line) for line in diagnostic_lines):
         raise ValueError(f"JLinkExe failed (exit {result.returncode}):\n{result.stdout.rstrip()}")
 
 

@@ -11,6 +11,27 @@ from unittest.mock import patch
 from tools import jlink
 
 
+SUCCESSFUL_FLASH_OUTPUT = """J-Link Commander will now exit on Error
+J-Link Command File read successfully.
+Processing script file...
+J-Link>ExitOnError 1
+J-Link Commander will now exit on Error
+J-Link>connect
+J-Link connection not established yet but required for command.
+Connecting to J-Link ...O.K.
+...
+J-Link>LoadFile image.bin 0x08000000 noreset
+'loadfile': Skipping reset & halt of MCU before download.
+Downloading file [image.bin]...
+Verifying flash   [100%] Done.
+J-Link: Flash download: Bank 0 @ 0x08000000: 1 range affected (8192 bytes)
+O.K.
+J-Link>SaveBin readback.bin 0x08000000 0x19F0
+Reading 6640 bytes from addr 0x08000000 into file...O.K.
+Script processing completed.
+"""
+
+
 def elf_listing(address, size, segment_address=None, segment_size=None):
     if segment_address is None:
         segment_address = address
@@ -51,7 +72,7 @@ class CommanderTests(unittest.TestCase):
         self.work = Path(directory.name)
         self.trace = self.work / "commander.log"
         probe = self.work / "JLinkExe"
-        probe.write_text(f"#!{sys.executable}\n" + """
+        probe.write_text(f"#!{sys.executable}\n" + f"""
 import os
 from pathlib import Path
 import sys
@@ -69,10 +90,15 @@ if mode == 'nonzero':
 if mode == 'timeout':
     time.sleep(10)
 if 'SaveBin readback.bin' in script:
+    print({SUCCESSFUL_FLASH_OUTPUT!r}, end='')
     data = Path('image.bin').read_bytes()
     if mode == 'mismatch':
         data = data[:-1] + bytes([data[-1] ^ 1])
     Path('readback.bin').write_bytes(data)
+    if mode == 'banner_with_error':
+        print('Error: Flash read failed.')
+    if mode == 'banner_with_inline_error':
+        print('J-Link Commander will now exit on Error: Flash read failed.')
 if 'SaveBin backup.bin' in script:
     Path('backup.bin').write_bytes(b'\\xff' * (128 * 1024))
 """, encoding="utf-8")
@@ -120,11 +146,18 @@ if 'SaveBin backup.bin' in script:
                 jlink.flash(Path("app.elf"), self.work, None, False)
         self.assertNotIn("\nr\ng\n", self.trace.read_text())
 
-    def test_matching_readback_allows_reset_and_run(self):
+    def test_matching_readback_allows_reset_and_run_with_real_banner(self):
         with self.prepare_image(), redirect_stdout(io.StringIO()):
             jlink.flash(Path("app.elf"), self.work, None, False)
         calls = self.trace.read_text()
         self.assertIn("SaveBin readback.bin 0x0800C200 0x5\nexit\nExitOnError 1\nconnect\nr\ng\nexit", calls)
+
+    def test_real_error_with_banner_prevents_reset_and_run(self):
+        for mode in ("banner_with_error", "banner_with_inline_error"):
+            with self.subTest(mode=mode), self.prepare_image(), patch.dict(os.environ, {"FAKE_JLINK_MODE": mode}):
+                with self.assertRaisesRegex(ValueError, r"Flash read failed\."):
+                    jlink.flash(Path("app.elf"), self.work, None, False)
+        self.assertNotIn("\nr\ng\n", self.trace.read_text())
 
     def test_backup_preserves_existing_file(self):
         path = self.work / "out.bin"
