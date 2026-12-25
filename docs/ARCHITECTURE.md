@@ -28,7 +28,7 @@ R1～R4 的具体数值是本稿提出的目标，可在批准时修改。
 | Flash 擦写 | 擦一页最长约 24.5 ms，期间 CPU 取指停顿 | 事实（数据手册/RM0440） |
 | 终端电阻 | 只能人工拨动，PB2 只能读状态 | 事实（原理图） |
 | 用户按键、VBUS 检测 | 无 | 事实（原理图） |
-| Boot 区写保护 | 旧记录称 page 0～23 已写保护 | **待复核**，烧录前只读确认 |
+| Boot 区写保护 | 未启用，`WRP1AR`、`WRP1BR` 均为 `0xFFC0FFFF`（起始页大于结束页），`OPTR=0xFBEFF8AA` | 2026-12-25 SWD 只读确认 |
 
 最短帧的时限：1 Mbit/s 标准帧无数据约 47 位，即 47 µs 一帧，FIFO 约 141 µs 填满。
 因此收帧必须在中断里完成，且运行期间不得擦写 Flash。
@@ -118,6 +118,8 @@ tests/  tools/  docs/  host/
 - `#include` 的目标必须是字符串字面量或尖括号路径，禁止使用宏指定头文件。
 - `FreeRTOSConfig.h`、`usb_config.h` 放 `platform/stm32g431/config/`，因为 middleware 只能依赖 platform。
 - 没有 `driver/device`：收发器只有一个待机引脚，由 bsp 处理。
+- App 启动时 HSE 或 PLL 失败则维持 HSI16，点亮错误灯，禁止启用 CAN 和 USB。成功切换后启用 CSS，运行中的 HSE 故障通过 NMI 进入安全停机。
+- App 和 Boot 的复位入口按 ES0431 §2.2.7 在使用栈或写 SRAM 前分别预读 SRAM1、SRAM2 和 CCM SRAM。本板关闭 SRAM 奇偶校验；复位入口检测到校验开启时直接进入无栈安全停机。
 
 ## 5. 运行时
 
@@ -126,6 +128,7 @@ tests/  tools/  docs/  host/
 | TIM2 注入结束 | 硬件单脉冲已结束输出，仅上锁并记录；不调用 RTOS |
 | FDCAN | 取空 FIFO、附时间戳、写入环形缓冲、通知任务 |
 | USB | 端点处理，通知任务 |
+| USART1 | 发送调试日志，不调用 RTOS |
 | SysTick / PendSV | RTOS |
 
 | 任务（优先级从高到低） | 职责 |
@@ -170,7 +173,4 @@ M1～M3 期间 App 就链接在 0x0800C000，但没有 Boot 时无法独立启�
 
 ## 8. 待确认
 
-1. R1～R4 的目标数值。
-2. 板上写保护的实际状态：需要授权一次 SWD 只读读取。
-
-两项均不阻塞 M0。
+R1～R4 的目标数值仍待确认，不阻塞 M0。

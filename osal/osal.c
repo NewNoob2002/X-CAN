@@ -19,14 +19,19 @@ _Noreturn void osal_start(osal_task_fn_t task)
     platform_halt();
 }
 
-void osal_delay_ticks(uint32_t ticks)
+void osal_delay_until(uint32_t * p_release_ms, uint32_t period_ms)
 {
-    vTaskDelay(ticks);
+    vTaskDelayUntil(p_release_ms, period_ms);
 }
 
 uint32_t osal_uptime_ms(void)
 {
     return xTaskGetTickCount();
+}
+
+uint32_t osal_stack_min_free_words(void)
+{
+    return uxTaskGetStackHighWaterMark(NULL);
 }
 
 /**

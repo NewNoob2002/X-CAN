@@ -1,14 +1,19 @@
 #include "board_clock.h"
 #include "board_io.h"
-#include "led_if.h"
+#include "debounce.h"
+#include "led_policy.h"
 #include "osal_if.h"
 #include "platform_clock.h"
 #include "startup.h"
 #include "uart_log.h"
 
-#define LOG_INTERVAL_TICKS 1000U
-/* 启动行最长，模板含十位十进制频率与完整的寄存器十六进制字段。 */
+#define SYSTEM_PERIOD_MS 10U
+#define TERM_STABLE_SAMPLES 3U
+#define LOG_PERIOD_MS 1000U
 #define LOG_LINE_SIZE sizeof("boot reset=0x00000000 sysclk_hz=0000000000 source=HSE_PLL_144 dev_id=0x000 optr=0x00000000\r\n")
+
+_Static_assert(LOG_LINE_SIZE >= sizeof("uptime_ms=4294967295 dropped=4294967295 term=1 stack_free_words=4294967295\r\n"),
+               "Log buffer must fit the longest status line");
 
 static platform_reset_info_t reset_info;
 
@@ -75,30 +80,65 @@ static void log_boot(char * p_line)
 }
 
 /**
- * @brief 每秒翻转状态灯并记录运行时间、日志丢弃数和拨杆原始电平。
+ * @brief 记录当前运行状态和系统任务的栈余量。
+ * @param p_line 单条日志的格式化缓冲。
+ * @param now_ms 当前运行时间。
+ * @param closed 终端开关去抖后的状态。
+ */
+static void log_status(char * p_line, uint32_t now_ms, bool closed)
+{
+    char * p_end = append_text(p_line, "uptime_ms=");
+    p_end = append_number(p_end, now_ms, 10U, 1U);
+    p_end = append_text(p_end, " dropped=");
+    p_end = append_number(p_end, uart_log_dropped_count(), 10U, 1U);
+    p_end = append_text(p_end, " term=");
+    *p_end++ = closed ? '1' : '0';
+    p_end = append_text(p_end, " stack_free_words=");
+    p_end = append_number(p_end, osal_stack_min_free_words(), 10U, 1U);
+    p_end = append_text(p_end, "\r\n");
+    (void)uart_log_write(p_line, (uint32_t)(p_end - p_line));
+}
+
+/**
+ * @brief 周期更新灯和终端状态，终端变化立即记录，每秒另记运行状态。
  * @param p_argument 任务参数，本任务不使用。
  */
 static void system_task(void * p_argument)
 {
     (void)p_argument;
     char line[LOG_LINE_SIZE];
-    bool status_on = false;
+    debounce_t termination;
+    led_policy_t leds;
+    led_policy_input_t const health = {.clock_fault = (board_clock_source() == HSI_16)};
+    uint32_t release_ms = osal_uptime_ms();
+    uint32_t last_log_ms = release_ms;
 
+    (void)debounce_init(&termination, board_termination_closed(), TERM_STABLE_SAMPLES);
+    led_policy_init(&leds, release_ms);
+    led_policy_update(&leds, release_ms, &health);
     log_boot(line);
     for (;;)
     {
-        osal_delay_ticks(LOG_INTERVAL_TICKS);
-        status_on = !status_on;
-        led_set(LED_STATUS, status_on);
+        osal_delay_until(&release_ms, SYSTEM_PERIOD_MS);
+        uint32_t now_ms = osal_uptime_ms();
+        /* 跳过错过的周期点，避免用同一时刻的读数补采样。 */
+        uint32_t missed_ms = now_ms - release_ms;
+        release_ms += missed_ms - (missed_ms % SYSTEM_PERIOD_MS);
+        led_policy_update(&leds, now_ms, &health);
+        if (debounce_update(&termination, board_termination_closed()))
+        {
+            char * p_end = append_text(line, "term_changed=");
+            *p_end++ = debounce_state(&termination) ? '1' : '0';
+            p_end = append_text(p_end, "\r\n");
+            (void)uart_log_write(line, (uint32_t)(p_end - line));
+        }
 
-        char * p_end = append_text(line, "uptime_ms=");
-        p_end = append_number(p_end, osal_uptime_ms(), 10U, 1U);
-        p_end = append_text(p_end, " dropped=");
-        p_end = append_number(p_end, uart_log_dropped_count(), 10U, 1U);
-        p_end = append_text(p_end, " term=");
-        *p_end++ = board_termination_closed() ? '1' : '0';
-        p_end = append_text(p_end, "\r\n");
-        (void)uart_log_write(line, (uint32_t)(p_end - line));
+        uint32_t since_log_ms = release_ms - last_log_ms;
+        if (since_log_ms >= LOG_PERIOD_MS)
+        {
+            last_log_ms += since_log_ms - (since_log_ms % LOG_PERIOD_MS);
+            log_status(line, now_ms, debounce_state(&termination));
+        }
     }
 }
 
@@ -107,7 +147,6 @@ int main(void)
     reset_info = platform_read_reset_info();
     board_clock_init();
     board_io_init();
-    led_set(LED_ERROR, board_clock_source() == HSI_16);
     uart_log_init(platform_clock_hz());
     osal_start(system_task);
 }

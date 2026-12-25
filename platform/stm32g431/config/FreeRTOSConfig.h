@@ -20,7 +20,8 @@
 #define configKERNEL_PROVIDED_STATIC_MEMORY    0
 #define configCHECK_FOR_STACK_OVERFLOW         2
 #define configTASK_RETURN_ADDRESS             platform_halt
-#define INCLUDE_vTaskDelay                     1
+#define INCLUDE_xTaskDelayUntil                1
+#define INCLUDE_uxTaskGetStackHighWaterMark    1
 
 /* NVIC 优先级字段在高 4 位，优先级 0～4 的 ISR 不得调用内核。 */
 #define configKERNEL_INTERRUPT_PRIORITY        (15U << (8U - __NVIC_PRIO_BITS))
