@@ -596,23 +596,23 @@ void test_timestamp_and_get_state_exact_wire_bytes_and_invalid_cases (void)
             uint8_t      expected[12];
         } const cases[] = {
             {
-                { CAN_STATE_ERROR_ACTIVE, 0U, 0U, 0U },
+                { .state = CAN_STATE_ERROR_ACTIVE, .rx_errors = 0U, .tx_errors = 0U, .rx_dropped = 0U },
                 { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U }
             },
             {
-                { CAN_STATE_ERROR_WARNING, 96U, 100U, 0U },
+                { .state = CAN_STATE_ERROR_WARNING, .rx_errors = 96U, .tx_errors = 100U, .rx_dropped = 0U },
                 { 0x01U, 0x00U, 0x00U, 0x00U, 0x60U, 0x00U, 0x00U, 0x00U, 0x64U, 0x00U, 0x00U, 0x00U }
             },
             {
-                { CAN_STATE_ERROR_PASSIVE, 128U, 200U, 5U },
+                { .state = CAN_STATE_ERROR_PASSIVE, .rx_errors = 128U, .tx_errors = 200U, .rx_dropped = 5U },
                 { 0x02U, 0x00U, 0x00U, 0x00U, 0x80U, 0x00U, 0x00U, 0x00U, 0xC8U, 0x00U, 0x00U, 0x00U }
             },
             {
-                { CAN_STATE_BUS_OFF, 0U, 256U, 0U },
+                { .state = CAN_STATE_BUS_OFF, .rx_errors = 0U, .tx_errors = 256U, .rx_dropped = 0U },
                 { 0x03U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U, 0x00U, 0x00U }
             },
             {
-                { CAN_STATE_STOPPED, 1U, 2U, 0U },
+                { .state = CAN_STATE_STOPPED, .rx_errors = 1U, .tx_errors = 2U, .rx_dropped = 0U },
                 { 0x04U, 0x00U, 0x00U, 0x00U, 0x01U, 0x00U, 0x00U, 0x00U, 0x02U, 0x00U, 0x00U, 0x00U }
             }
         };
@@ -1001,7 +1001,7 @@ void test_get_state_while_control_request_pending (void)
     /* START 尚未应用，GET_STATE 如实返回控制器当前 STOPPED 状态。 */
     can_get_status_Stub(stub_can_get_status);
     {
-        g_mock_status = (can_status_t){ CAN_STATE_STOPPED, 0U, 0U, 0U };
+        g_mock_status = (can_status_t){ .state = CAN_STATE_STOPPED, .rx_errors = 0U, .tx_errors = 0U, .rx_dropped = 0U };
         TEST_ASSERT_TRUE(gs_usb_on_control(&gs, &state_req, state_out, &out_len));
         TEST_ASSERT_EQUAL_UINT32(12U, out_len);
         TEST_ASSERT_EQUAL_HEX8_ARRAY(expected_stopped, state_out, 12U);
@@ -1016,7 +1016,7 @@ void test_get_state_while_control_request_pending (void)
 
     /* RESET 尚未应用，GET_STATE 仍如实返回控制器当前真实状态。 */
     {
-        g_mock_status = (can_status_t){ CAN_STATE_ERROR_ACTIVE, 3U, 7U, 0U };
+        g_mock_status = (can_status_t){ .state = CAN_STATE_ERROR_ACTIVE, .rx_errors = 3U, .tx_errors = 7U, .rx_dropped = 0U };
         TEST_ASSERT_TRUE(gs_usb_on_control(&gs, &state_req, state_out, &out_len));
         TEST_ASSERT_EQUAL_HEX8_ARRAY(expected_active, state_out, 12U);
     }
@@ -1026,7 +1026,7 @@ void test_get_state_while_control_request_pending (void)
     gs_usb_process_control(&gs);
 
     {
-        g_mock_status = (can_status_t){ CAN_STATE_STOPPED, 0U, 0U, 0U };
+        g_mock_status = (can_status_t){ .state = CAN_STATE_STOPPED, .rx_errors = 0U, .tx_errors = 0U, .rx_dropped = 0U };
         TEST_ASSERT_TRUE(gs_usb_on_control(&gs, &state_req, state_out, &out_len));
         TEST_ASSERT_EQUAL_HEX8_ARRAY(expected_stopped, state_out, 12U);
     }
@@ -1479,7 +1479,7 @@ void test_device_to_host_four_frame_lengths_and_all_fd_dlcs (void)
     gs_usb_t gs;
     uint8_t out[96];
     uint32_t out_len = 0U;
-    can_status_t ok_status = { CAN_STATE_ERROR_ACTIVE, 0U, 0U, 0U };
+    can_status_t ok_status = { .state = CAN_STATE_ERROR_ACTIVE, .rx_errors = 0U, .tx_errors = 0U, .rx_dropped = 0U };
 
     gs_usb_init(&gs);
     can_receive_Stub(stub_can_receive);
@@ -1729,7 +1729,7 @@ void test_overflow_flag_reported_once_per_rx_dropped_increase (void)
     can_get_status_Stub(stub_can_get_status);
 
     /* 1. rx_dropped == 0 -> OVERFLOW 不置位。 */
-    st = (can_status_t){ CAN_STATE_ERROR_ACTIVE, 0U, 0U, 0U };
+    st = (can_status_t){ .state = CAN_STATE_ERROR_ACTIVE, .rx_errors = 0U, .tx_errors = 0U, .rx_dropped = 0U };
     g_mock_status    = st;
     g_mock_event     = rx_ev;
     g_has_mock_event = true;
