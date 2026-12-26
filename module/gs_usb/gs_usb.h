@@ -61,9 +61,10 @@ typedef struct
     _Atomic uint32_t         session_id;   /* 每次启停递增，通知上送侧重置溢出基线 */
     _Atomic uint32_t         rejected_frames;
 
-    /* 以下字段仅由 can_receive() 的唯一调用者任务维护。 */
+    /* 以下字段仅由事件编码侧（CAN 事件唯一消费者任务）维护。 */
     uint32_t                 rx_session_id;
     uint32_t                 last_rx_dropped;
+    can_state_t              rx_can_state;
 } gs_usb_t;
 
 /**
@@ -132,22 +133,42 @@ gs_usb_tx_result_t gs_usb_submit_host_frame (gs_usb_t * p_gs,
                                              uint32_t length);
 
 /**
- * @brief 从 can_receive() 取出最早的一个事件并编码为主机批量 IN 帧。
+ * @brief 返回当前活动模式下编码单帧所需的最大缓冲区字节数（20/24/76/80）。
  *
- * 仅限 can_receive() 的唯一调用者任务调用。先校验缓冲容量再取事件，
- * 避免容量不足时丢事件。检测到 can_status_t.rx_dropped 增长时，在本次
- * 上送帧的 flags 中置 OVERFLOW 位一次。
+ * 调用方在调用 can_receive() 前应先确认输出缓冲不小于此值，避免取走事件后
+ * 因容量不足而丢失事件。
+ *
+ * @param p_gs 协议实例指针；为 NULL 时返回 0。
+ * @return 当前模式下的最大编码字节数。
+ */
+uint32_t gs_usb_max_frame_length (gs_usb_t const * p_gs);
+
+/**
+ * @brief 将一个 CAN 事件编码为主机批量 IN 帧。
+ *
+ * 仅限 CAN 事件的唯一消费者任务调用；本函数不再调用 can_receive()，便于
+ * 调用方将同一事件同步交给诊断统计模块。
+ * 检测到 can_status_t.rx_dropped 增长时，在本次上送帧的 flags 中置 OVERFLOW
+ * 位一次。
+ * CAN_EVENT_ERROR 编码为经典 Linux 错误帧（echo_id=0xFFFFFFFF、DLC=8、不带
+ * FD 标志）；仅当状态实际变化（或纯状态变化事件）时才置 CAN_ERR_CRTL /
+ * CAN_ERR_BUSOFF，避免 Linux gs_usb 驱动误改主机状态。
+ * CAN_EVENT_SEND_FAILED 仍按 echo_id=tag 回送，否则 Linux 发送槽会泄漏；
+ * Linux 驱动会将其计入已发送（gs_usb 协议限制），真实发送失败次数由控制接口
+ * GET_CAN_DIAG.tx_failed 提供。
  *
  * @param[in,out] p_gs 协议实例指针。
+ * @param p_event 待编码的 CAN 事件。
  * @param[out] p_buf 输出帧缓冲。
  * @param capacity p_buf 容量（字节）。
  * @param[out] p_length 编码后的帧长（20/24/76/80 字节）。
- * @return 成功取出并编码返回 true；无事件或参数/容量无效返回 false。
+ * @return 编码成功返回 true；参数、事件类型无效或容量不足返回 false。
  */
-bool gs_usb_poll_can_event (gs_usb_t * p_gs,
-                            uint8_t * p_buf,
-                            uint32_t capacity,
-                            uint32_t * p_length);
+bool gs_usb_encode_event (gs_usb_t * p_gs,
+                          can_event_t const * p_event,
+                          uint8_t * p_buf,
+                          uint32_t capacity,
+                          uint32_t * p_length);
 
 /**
  * @brief 查询会话编号；每应用一次启停请求递增，可据此识别跨重启滞留的帧。

@@ -8,6 +8,7 @@
 | --- | --- | --- | --- | --- | --- |
 | `0x01` | `GET_INFO` | IN (D2H) | `0` | 24 B | 支持 |
 | `0x02` | `GET_STATUS` | IN (D2H) | `0` | 20 B | 支持 |
+| `0x03` | `GET_CAN_DIAG` | IN (D2H) | `0` | 64 B | 支持（由 `capabilities.bit2` 指示） |
 | `0x10` | `ENTER_BOOT` | OUT (H2D) | `0` | 保留 | 保留，STALL |
 | `0x20`～`0x2F` | 错误注入请求 | 保留 | `0` | 保留 | 保留，STALL |
 
@@ -23,7 +24,7 @@
 | `5` | 1 | `u8` | `fw_minor` | 固件次版本 |
 | `6` | 1 | `u8` | `fw_patch` | 固件修订号 |
 | `7` | 1 | `u8` | `hw_revision` | 硬件修订号 |
-| `8` | 4 | `u32` | `capabilities` | 能力位图：`bit0` = `ENTER_BOOT`，`bit1` = `INJECT`；v1 恒为 `0` |
+| `8` | 4 | `u32` | `capabilities` | 能力位图：`bit0` = `ENTER_BOOT`，`bit1` = `INJECT`，`bit2` = `CAN_DIAG`；未实现位恒为 `0` |
 | `12` | 12 | `u8[12]` | `device_id` | 芯片 96 位唯一 ID（原样字节序） |
 
 ### `0x02 GET_STATUS`（20 字节）
@@ -39,12 +40,37 @@
 | `12` | 4 | `u32` | `usb_rx_rejected` | USB 拒绝的非法主机帧计数 |
 | `16` | 4 | `u32` | `log_dropped` | 调试日志丢弃计数 |
 
+### `0x03 GET_CAN_DIAG`（64 字节）
+
+仅当 `GET_INFO.capabilities` 的 `bit2`（`CAN_DIAG`）置位时有效；未置位时回复 `STALL`。除当前错误状态与 TEC/REC 外，累计计数从最近一次 CAN 启动起算，按 `u32` 自然回绕。
+
+| 偏移 | 长度 | 类型 | 字段 | 说明 |
+| --- | --- | --- | --- | --- |
+| `0` | 1 | `u8` | `can_state` | `0`=ERROR_ACTIVE，`1`=ERROR_WARNING，`2`=ERROR_PASSIVE，`3`=BUS_OFF，`4`=STOPPED |
+| `1` | 1 | `u8` | `reserved0` | 保留，固定为 `0` |
+| `2` | 2 | `u16` | `bus_load_permille` | 最近 1 秒总线负载千分比（`0`～`1000`）；按 ISO 11898-1 理论位数计算，不含动态填充位，为下限估计 |
+| `4` | 4 | `u32` | `tx_errors` | 发送错误计数（TEC） |
+| `8` | 4 | `u32` | `rx_errors` | 接收错误计数（REC） |
+| `12` | 4 | `u32` | `rx_dropped` | CAN 启动至今接收丢帧计数 |
+| `16` | 4 | `u32` | `tx_failed` | 单次发送模式下发送失败计数（注：gs_usb 数据通道为防发送槽泄漏仍会回送 `echo_id`，Linux 会将其计入已发送，真实失败数以本字段为准） |
+| `20` | 4 | `u32` | `bus_off_count` | CAN 启动至今进入 BUS_OFF 的次数 |
+| `24` | 4 | `u32` | `err_stuff` | 位填充错误计数 |
+| `28` | 4 | `u32` | `err_form` | 格式错误计数 |
+| `32` | 4 | `u32` | `err_ack` | 应答错误计数 |
+| `36` | 4 | `u32` | `err_bit_recessive` | 隐性位错误计数（发隐性读到显性） |
+| `40` | 4 | `u32` | `err_bit_dominant` | 显性位错误计数（发显性读到隐性） |
+| `44` | 4 | `u32` | `err_crc` | CRC 错误计数 |
+| `48` | 4 | `u32` | `rx_frames` | CAN 启动至今累计接收帧数 |
+| `52` | 4 | `u32` | `tx_frames` | CAN 启动至今累计发送帧数 |
+| `56` | 4 | `u32` | `rx_fps` | 最近 1 秒接收帧率（帧/秒） |
+| `60` | 4 | `u32` | `tx_fps` | 最近 1 秒发送帧率（帧/秒） |
+
 ## 错误行为
 
 - 以下情况一律回复 USB `STALL`：
   - 接口号不是 `1`；
   - `wValue != 0`；
-  - 传输方向错误（如对 `GET_INFO`/`GET_STATUS` 发 OUT）；
+  - 传输方向错误（如对 `GET_INFO`/`GET_STATUS`/`GET_CAN_DIAG` 发 OUT）；
   - 保留请求（`0x10`、`0x20+`）或未知 `bRequest`。
 - IN 请求的 `wLength` 处理遵循 USB 惯例：
   - `wLength < 载荷长度`：返回前 `wLength` 字节的截断前缀（`wLength == 0` 返回 0 字节）；

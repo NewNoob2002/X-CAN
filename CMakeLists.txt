@@ -170,3 +170,8 @@ target_compile_options(can_backend PRIVATE -Wall -Wextra -Werror)
 target_sources(xcan_app PRIVATE app/fw/can_task.c app/fw/usb_can_link.c)
 # gs_usb 依赖 CAN 后端，链接顺序须在其后。
 target_link_libraries(xcan_app PRIVATE gs_usb ctrl_proto usb_cherry can_backend)
+
+add_library(can_diag STATIC module/can_diag/can_diag.c)
+target_include_directories(can_diag PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/can_diag")
+target_link_libraries(can_diag PUBLIC xcan_interface)
+target_compile_options(can_diag PRIVATE -Wall -Wextra -Werror)
