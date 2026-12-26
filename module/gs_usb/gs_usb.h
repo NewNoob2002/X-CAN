@@ -57,6 +57,7 @@ typedef struct
     /* 以下字段由 CAN 所有者任务维护。 */
     uint32_t                 applied_seq;
     gs_usb_request_copy_fn_t copy_request;
+    can_config_t             active_config;
     _Atomic uint32_t         active_flags; /* 运行态/FD/时间戳位图，供任务侧读取 */
     _Atomic uint32_t         session_id;   /* 每次启停递增，通知上送侧重置溢出基线 */
     _Atomic uint32_t         rejected_frames;
@@ -117,6 +118,10 @@ void gs_usb_on_ready (gs_usb_t * p_gs, bool ready);
  */
 void gs_usb_process_control (gs_usb_t * p_gs);
 
+/** @brief 从 CAN 所有者任务读取生效配置。 @param p_gs 协议实例。 @param p_config 输出。
+ *  @return 会话是否已成功启动。 */
+bool gs_usb_active_config (gs_usb_t const * p_gs, can_config_t * p_config);
+
 /**
  * @brief 解码一帧主机批量 OUT 数据并尝试提交给 can_send()。
  *
@@ -131,6 +136,13 @@ void gs_usb_process_control (gs_usb_t * p_gs);
 gs_usb_tx_result_t gs_usb_submit_host_frame (gs_usb_t * p_gs,
                                              uint8_t const * p_buf,
                                              uint32_t length);
+
+/** @brief 为已拒绝但可识别 echo_id 的主机帧编码完成回送，释放主机发送槽。
+ *  @param p_gs 协议实例。 @param p_frame 被拒绝的批量 OUT 帧。 @param frame_length 实收长度。
+ *  @param p_buf 批量 IN 缓冲。 @param capacity 缓冲容量。 @param p_length 实际输出长度。
+ *  @return 是否产生回送。该回送不表示总线发送成功。 */
+bool gs_usb_encode_rejected_echo (gs_usb_t * p_gs, uint8_t const * p_frame, uint32_t frame_length,
+                                  uint8_t * p_buf, uint32_t capacity, uint32_t * p_length);
 
 /**
  * @brief 返回当前活动模式下编码单帧所需的最大缓冲区字节数（20/24/76/80）。
@@ -176,6 +188,10 @@ bool gs_usb_encode_event (gs_usb_t * p_gs,
  * @param p_gs 协议实例指针；为 NULL 时返回 0。
  */
 uint32_t gs_usb_session (gs_usb_t const * p_gs);
+
+/** @brief 标记批量 OUT 到达时的模式请求。 @param p_gs 协议实例。
+ *  @return 最近登记的启停序号，可在 USB ISR 或 CAN 任务读取。 */
+uint32_t gs_usb_requested_seq (gs_usb_t const * p_gs);
 
 /**
  * @brief 查询累计拒绝的非法主机帧数。可在任意上下文调用。

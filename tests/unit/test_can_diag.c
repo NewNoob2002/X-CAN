@@ -340,4 +340,18 @@ void test_near_and_above_100_percent_load_no_overflow (void)
     TEST_ASSERT_EQUAL_UINT32(0U, stats.tx_fps);
 }
 
+void test_event_delayed_by_usb_does_not_reset_the_active_window (void)
+{
+    can_diag_t diag;
+    can_diag_stats_t stats;
+    can_diag_reset(&diag, &CFG_1M_CLASSIC, 48000000U, 0U);
+    can_event_t const recent = make_frame_event(CAN_EVENT_RECEIVED, 0U, 8U, 2000000U);
+    can_event_t const stale = make_frame_event(CAN_EVENT_RECEIVED, 0U, 8U, 100000U);
+    can_diag_on_event(&diag, &recent);
+    can_diag_on_event(&diag, &stale);
+    can_diag_get_stats(&diag, 2001000U, &stats);
+    TEST_ASSERT_EQUAL_UINT32(2U, stats.rx_frames);
+    TEST_ASSERT_EQUAL_UINT32(1U, stats.rx_fps);
+}
+
 /*** end of file ***/

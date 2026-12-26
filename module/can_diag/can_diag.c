@@ -358,9 +358,9 @@ can_diag_on_event (can_diag_t * p_diag, can_event_t const * p_event)
     uint32_t behind     = p_diag->bucket_start_us - ts_us;
     uint32_t target_idx = CAN_DIAG_BUCKET_COUNT;
 
-    if ((behind > 0U) && (behind <= CAN_DIAG_WINDOW_US))
+    if ((behind > 0U) && (behind < (UINT32_MAX / 2U + 1U)))
     {
-        /* 事件时间戳略早于当前桶起点，归入对应的历史桶而不回退窗口。 */
+        /* USB 反压可使事件滞留超过窗口。此时只累计总数，不回退窗口。 */
         uint32_t back_steps = 1U + ((behind - 1U) / CAN_DIAG_BUCKET_US);
 
         if (back_steps < CAN_DIAG_BUCKET_COUNT)

@@ -1,8 +1,10 @@
 #include "board_clock.h"
 #include "board_io.h"
+#include "can_if.h"
 #include "can_task.h"
 #include "can_timestamp.h"
 #include "debounce.h"
+#include "fdcan.h"
 #include "led_policy.h"
 #include "osal_if.h"
 #include "platform_clock.h"
@@ -12,8 +14,14 @@
 #define SYSTEM_PERIOD_MS 10U
 #define TERM_STABLE_SAMPLES 3U
 #define LOG_PERIOD_MS 1000U
-/* 最长的日志行是状态行。 */
-#define LOG_LINE_SIZE sizeof("uptime_ms=4294967295 dropped=4294967295 term=1 stack_free_words=4294967295 can_stack_free_words=4294967295 usb_ready=1\r\n")
+/* 日志只由 system 任务格式化，使用静态缓冲保留任务栈余量。 */
+#define LOG_LINE_SIZE 224U
+
+_Static_assert(LOG_LINE_SIZE >= sizeof("uptime_ms=4294967295 dropped=4294967295 term=1"
+                                      " stack_free_words=4294967295 can_stack_free_words=4294967295 usb_ready=1"
+                                      " can_state=4 fdcan_irq_max_cycles=4294967295"
+                                      " fdcan_error_events_lost=4294967295 rx_dropped=4294967295\r\n"),
+               "Log buffer must fit the longest status line");
 
 _Static_assert(LOG_LINE_SIZE >= sizeof("boot reset=0x00000000 sysclk_hz=0000000000 source=HSE_PLL_144 dev_id=0x000 optr=0x00000000\r\n"),
                "Log buffer must fit the boot line");
@@ -89,8 +97,9 @@ static void log_boot(char * p_line)
  * @param p_line 单条日志的格式化缓冲。
  * @param now_ms 当前运行时间。
  * @param closed 终端开关去抖后的状态。
+ * @param p_can 当前 CAN 状态。
  */
-static void log_status(char * p_line, uint32_t now_ms, bool closed)
+static void log_status(char * p_line, uint32_t now_ms, bool closed, can_status_t const * p_can)
 {
     char * p_end = append_text(p_line, "uptime_ms=");
     p_end = append_number(p_end, now_ms, 10U, 1U);
@@ -107,6 +116,14 @@ static void log_status(char * p_line, uint32_t now_ms, bool closed)
     can_task_usb_state(&usb);
     p_end = append_text(p_end, " usb_ready=");
     *p_end++ = usb.ready ? '1' : '0';
+    p_end = append_text(p_end, " can_state=");
+    p_end = append_number(p_end, (uint32_t)p_can->state, 10U, 1U);
+    p_end = append_text(p_end, " fdcan_irq_max_cycles=");
+    p_end = append_number(p_end, fdcan_irq_max_cycles(), 10U, 1U);
+    p_end = append_text(p_end, " fdcan_error_events_lost=");
+    p_end = append_number(p_end, fdcan_error_events_lost(), 10U, 1U);
+    p_end = append_text(p_end, " rx_dropped=");
+    p_end = append_number(p_end, p_can->rx_dropped, 10U, 1U);
     p_end = append_text(p_end, "\r\n");
     (void)uart_log_write(p_line, (uint32_t)(p_end - p_line));
 }
@@ -138,12 +155,14 @@ static void log_usb_change(char * p_line, uint32_t * p_logged_changes)
 static void system_task(void * p_argument)
 {
     (void)p_argument;
-    char line[LOG_LINE_SIZE];
+    static char line[LOG_LINE_SIZE];
     debounce_t termination;
     led_policy_t leds;
-    led_policy_input_t health = {.clock_fault = (board_clock_source() == HSI_16)};
+    bool const clock_fault = board_clock_source() == HSI_16;
+    led_policy_input_t health = { .clock_fault = clock_fault };
     uint32_t usb_changes = 0U;
-    bool init_failure_logged = false;
+    bool usb_failure_logged = false;
+    bool can_failure_logged = false;
     uint32_t release_ms = osal_uptime_ms();
     uint32_t last_log_ms = release_ms;
 
@@ -161,13 +180,21 @@ static void system_task(void * p_argument)
 
         can_task_usb_state_t usb;
         can_task_usb_state(&usb);
-        if (usb.init_failed && !init_failure_logged)
+        if (usb.init_failed && !usb_failure_logged)
         {
-            /* USB 启动失败与时钟故障共用错误灯。 */
-            health.clock_fault = true;
-            init_failure_logged = uart_log_write("usb_init_failed\r\n",
-                                                 sizeof("usb_init_failed\r\n") - 1U);
+            usb_failure_logged = uart_log_write("usb_init_failed\r\n", sizeof("usb_init_failed\r\n") - 1U);
         }
+        bool const can_failed = can_task_init_failed();
+        if (can_failed && !can_failure_logged)
+        {
+            can_failure_logged = uart_log_write("can_init_failed\r\n", sizeof("can_init_failed\r\n") - 1U);
+        }
+
+        can_status_t can;
+        can_get_status(&can);
+        health.clock_fault = clock_fault || usb.init_failed || can_failed;
+        health.can_error = (can.state == CAN_STATE_BUS_OFF) || (can.state == CAN_STATE_ERROR_PASSIVE);
+        can_task_take_activity(&health.rx_activity, &health.tx_activity);
         led_policy_update(&leds, now_ms, &health);
         if (debounce_update(&termination, board_termination_closed()))
         {
@@ -187,7 +214,7 @@ static void system_task(void * p_argument)
         if (since_log_ms >= LOG_PERIOD_MS)
         {
             last_log_ms += since_log_ms - (since_log_ms % LOG_PERIOD_MS);
-            log_status(line, now_ms, debounce_state(&termination));
+            log_status(line, now_ms, debounce_state(&termination), &can);
         }
     }
 }

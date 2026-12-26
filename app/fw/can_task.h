@@ -33,4 +33,10 @@ void can_task_publish_health(can_task_health_t const * p_health);
 /** @brief 读取 USB 状态，可在任意任务调用。 */
 void can_task_usb_state(can_task_usb_state_t * p_state);
 
+/** @brief 查询 CAN 初始化结果是否失败，可在 system 任务读取。 @return 是否失败。 */
+bool can_task_init_failed(void);
+
+/** @brief system 任务读取并清除 CAN 活动。 @param p_rx RX 活动。 @param p_tx TX 活动。 */
+void can_task_take_activity(bool * p_rx, bool * p_tx);
+
 #endif

@@ -128,7 +128,7 @@ tests/  tools/  docs/  host/
 | 中断（优先级从高到低） | 工作 |
 | --- | --- |
 | TIM2 注入结束 | 硬件单脉冲已结束输出，仅上锁并记录；不调用 RTOS |
-| FDCAN | 取空 FIFO、附时间戳、写入环形缓冲、通知任务 |
+| FDCAN（优先级 5） | 处理入口快照中的 RX/TX FIFO、附时间戳、发布事件并通知任务 |
 | USB（优先级 6） | 端点处理、控制请求应答，通知任务 |
 | TIM3（优先级 10） | 1 MHz 时间戳的溢出扩展，不调用 RTOS |
 | USART1 | 发送调试日志，不调用 RTOS |
@@ -136,33 +136,28 @@ tests/  tools/  docs/  host/
 
 | 任务（优先级从高到低） | 职责 |
 | --- | --- |
-| usb_tx | USB 数据端点的唯一发送者，从环形缓冲取帧 |
-| can_ctrl | CAN 发送、启停、位时序、诊断、注入；FDCAN 与 TIM2 的唯一所有者 |
-| system | LED、终端去抖、健康检查与喂狗 |
+| can | 处理 USB 双向数据、CAN 启停和会话诊断，独占 FDCAN 的任务侧接口 |
+| system | 指示灯、终端去抖和运行日志 |
 
-M2 现状：
-
-- 只有 can 任务（即上表的 can_ctrl）和优先级较低的 system 任务。can 任务同时处理主机→CAN 和 CAN→主机，两个方向是 `app/fw/usb_can_link.c` 中的独立函数，M3 再拆出 usb_tx。
-- `usb_init()` 在 can 任务内调用，且仅当时钟为 HSE_PLL_144。无事可做时任务阻塞等待通知；帧暂时提交不了时 1 ms 后重试。
-- 中断回调直接改写收发归属标志，任务用 `taskENTER_CRITICAL` 读改；该临界区也会屏蔽优先级 5，只含最多 128 字节的复制。
-- CAN 后端：DevApp 为仅开发用的软件回环（`driver/bus/can_loopback.c`，必须带 LOOPBACK 启动）；Debug、Release 暂无后端（`can_none.c`），gs_usb 拒绝启动。
-- 时间戳用 TIM3（`can_timestamp.c`），M3 可直接作 FDCAN 外部时间戳源（RM0440 §44.3.4、§44.4.8 TSS=10）。TIM2 保留给注入。位时序基准时钟暂报 48 MHz，M3 最终确定。
+- 同一个 CAN 任务按顺序调用 `can_start`、`can_stop`、`can_send` 与 `can_receive`。若实测达不到延迟目标，再评估拆分 USB 发送任务及跨任务所有权。
+- 任务先初始化 CAN 再初始化 USB。FDCAN 和 USB ISR 通知 CAN 任务。普通发送反压以 1 ms 重试，bus-off 恢复和 USB IN 忙等待通知，诊断最迟每 100 ms 刷新一次。
+- USB 回调更新接收、发送缓冲的归属，任务以 OSAL 临界区交接。USB 暂停、复位、取消配置或拔线后，回调作废收发缓冲并登记停止，CAN 任务屏蔽中断、断开收发器、清空 FIFO 和事件环。拔线由 USB 总线空闲触发挂起，板上没有 VBUS 检测。Bus-off 时硬件保持 INIT，CAN 任务优先将收发器置待机，此路径独立于 USB IN 是否可写。
+- 三个预设都使用 FDCAN 后端。DevApp 保留独立启动地址。FDCAN 内核时钟为 PLLQ 48 MHz、分频 1，TIM3 提供外部时间戳（RM0440 §44.3.4、§44.4.8 TSS=10）。TIM2 保留给注入。
+- FDCAN ISR 向 128 项 SPSC 环发布 RX、发送结果和错误事件。普通事件最多占 118 项，另留 3 个在途发送结果及 7 个状态变化名额。会话启停先用生效的位时序切换诊断，再消费事件。每项事件先计入诊断再编码为 gs_usb 帧，USB 控制请求结合周期快照和实时控制器状态应答。
 - USB 设备栈为 CherryUSB v1.6.1（vendor 文件未改）。其挂起/取消配置事件缺失和部分控制请求缺陷由 `driver/bus/usb_cherry.c` 处理，其中五个函数用链接器 `--wrap` 替换；升级版本时必须逐项复核，并确认替换仍生效。
 
 - 所有任务、队列、缓冲静态分配，不使用堆。
 - 接收缓冲满时丢弃新帧、计数加一并上报，不静默丢失。
-- 只有各任务都报告进展后才喂狗。
-- 安全态顺序：先写输出锁存，再切换引脚模式。ARM=0、INJECT=0、STB=1、TXD=1。
-  以下情况进入安全态：上电、HardFault、栈溢出、断言失败、USB 断开、进入 Boot。
+- 看门狗启用后应在各任务都报告进展时喂狗。复位入口与 HardFault、栈溢出、断言失败路径调用 `bsp_safe_state`，保持 ARM=0、INJECT=0、STB=1、TXD=1。USB 断开时由 CAN 任务使收发器待机。
 
-## 6. 资源预算（目标，均未实测）
+## 6. 资源预算
 
 | 项 | 目标 | 测量方法 |
 | --- | --- | --- |
 | Boot Flash | ≤ 40 KiB / 48 KiB | map 文件，构建时检查 |
 | App Flash | ≤ 62 KiB / 78 KiB | 同上 |
 | App 静态 RAM | ≤ 26 KiB / 32 KiB | 同上 |
-| 其中接收缓冲 | 约 100 帧 × 80 B，约 8 KiB | 同上 |
+| FDCAN 事件环 | 128 × 84 B + 2 × 4 B 索引，合计 10,760 B | 编译期断言、`nm` 和 map 文件 |
 | 任务栈余量 | ≥ 25 % | 高水位实测 |
 | FDCAN 中断最坏时延 | ≤ 70 µs（141 µs 的一半） | DWT CYCCNT 与示波器 |
 
@@ -185,6 +180,7 @@ M1～M3 期间 App 就链接在 0x0800C000，但没有 Boot 时无法独立启�
 
 ## 8. M3 决定（2026-12-26 用户批准）
 
-- FDCAN 内核时钟固定 48 MHz（PLLQ），数据段支持 1、2、4、8 Mbit/s，不支持 5 Mbit/s。验收目标仍为 2 Mbit/s。
+- FDCAN 内核时钟固定 48 MHz（PLLQ）。标称速率范围 20 kbit/s～1 Mbit/s，数据段支持 1、2、4、8 Mbit/s，不支持 5 Mbit/s。验收目标为 2 Mbit/s。
 - bus-off 不自动恢复，由主机重新启动通道。Linux 下为 `ip link set can0 down` 后再 `up`。
 - 接收、发送完成与错误统一为 `can_if.h` 的事件流，由 can 任务单独消费。
+- 上板步骤及通过标准见 [M3 验证计划](validation/m3-plan.md)。

@@ -6,15 +6,14 @@
 
 /* 1 Hz、50 % 占空比对应半周期 500 ms。 */
 static uint32_t const LED_POLICY_HALF_PERIOD_MS = 500U;
+static uint32_t const CAN_ACTIVITY_HOLD_MS = 50U;
 
 void
 led_policy_init (led_policy_t * p_policy, uint32_t now_ms)
 {
     if (NULL != p_policy)
     {
-        p_policy->last_toggle_ms = now_ms;
-        p_policy->b_status_on    = true;
-        p_policy->b_error_on     = false;
+        *p_policy = (led_policy_t){ .last_toggle_ms = now_ms, .b_status_on = true };
 
         /* 初始化时对每盏灯各输出一次，确定上电后的已知状态。 */
         led_set(LED_CAN_TX, false);
@@ -52,6 +51,23 @@ update_status_led (led_policy_t * p_policy, uint32_t now_ms)
     }
 }
 
+/** @brief 延长活动灯点亮时间。 @param led 活动灯。 @param activity 是否收到活动。
+ *  @param now_ms 当前时间。 @param p_last_ms 上次活动时间。 @param p_on 当前灯态。 */
+static void
+update_activity_led (led_id_t led, bool activity, uint32_t now_ms, uint32_t * p_last_ms, bool * p_on)
+{
+    if (activity)
+    {
+        *p_last_ms = now_ms;
+    }
+    bool const on = activity || (*p_on && ((now_ms - *p_last_ms) < CAN_ACTIVITY_HOLD_MS));
+    if (on != *p_on)
+    {
+        *p_on = on;
+        led_set(led, on);
+    }
+}
+
 void
 led_policy_update (led_policy_t * p_policy,
                    uint32_t now_ms,
@@ -61,11 +77,14 @@ led_policy_update (led_policy_t * p_policy,
     {
         update_status_led(p_policy, now_ms);
 
-        if (p_input->clock_fault != p_policy->b_error_on)
+        bool const error = p_input->clock_fault || p_input->can_error;
+        if (error != p_policy->b_error_on)
         {
-            p_policy->b_error_on = p_input->clock_fault;
-            led_set(LED_ERROR, p_policy->b_error_on);
+            p_policy->b_error_on = error;
+            led_set(LED_ERROR, error);
         }
+        update_activity_led(LED_CAN_RX, p_input->rx_activity, now_ms, &p_policy->last_rx_ms, &p_policy->b_rx_on);
+        update_activity_led(LED_CAN_TX, p_input->tx_activity, now_ms, &p_policy->last_tx_ms, &p_policy->b_tx_on);
     }
 }
 

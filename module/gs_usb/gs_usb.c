@@ -802,11 +802,14 @@ gs_usb_process_control (gs_usb_t * p_gs)
          * 若执行期间又被新中断打断，下轮循环必会观测到 pending_seq != applied_seq。
          */
         p_gs->applied_seq = seq_before;
+        /* 在更改硬件之前使旧会话的诊断快照失效。 */
+        bump_session_id(p_gs);
 
         if (req_copy.b_start)
         {
             if (can_start(&req_copy.config))
             {
+                p_gs->active_config = req_copy.config;
                 uint32_t flags = ACTIVE_FLAG_RUNNING;
 
                 if (req_copy.b_fd)
@@ -829,16 +832,24 @@ gs_usb_process_control (gs_usb_t * p_gs)
                                       0U,
                                       memory_order_release);
             }
-
-            bump_session_id(p_gs);
         }
         else
         {
             atomic_store_explicit(&p_gs->active_flags, 0U, memory_order_release);
             can_stop();
-            bump_session_id(p_gs);
         }
     }
+}
+
+bool
+gs_usb_active_config (gs_usb_t const * p_gs, can_config_t * p_config)
+{
+    if (0U == (atomic_load_explicit(&p_gs->active_flags, memory_order_relaxed) & ACTIVE_FLAG_RUNNING))
+    {
+        return false;
+    }
+    *p_config = p_gs->active_config;
+    return true;
 }
 
 gs_usb_tx_result_t
@@ -858,7 +869,7 @@ gs_usb_submit_host_frame (gs_usb_t * p_gs,
     uint32_t active = atomic_load_explicit(&p_gs->active_flags,
                                            memory_order_relaxed);
 
-    if (0U == (active & ACTIVE_FLAG_RUNNING))
+    if ((0U == (active & ACTIVE_FLAG_RUNNING)) || (0U != (p_gs->active_config.modes & CAN_MODE_LISTEN_ONLY)))
     {
         increment_rejected_count(p_gs);
         return GS_USB_TX_REJECTED;
@@ -984,6 +995,29 @@ gs_usb_submit_host_frame (gs_usb_t * p_gs,
     }
 
     return GS_USB_TX_OK;
+}
+
+bool
+gs_usb_encode_rejected_echo (gs_usb_t * p_gs, uint8_t const * p_frame, uint32_t frame_length,
+                             uint8_t * p_buf, uint32_t capacity, uint32_t * p_length)
+{
+    if ((frame_length < GS_USB_HEADER_LEN) || (p_frame[9] != 0U))
+    {
+        return false;
+    }
+    uint32_t const echo_id = byte_order_load_le32(p_frame);
+    if (echo_id == GS_HOST_FRAME_ECHO_ID_RX)
+    {
+        return false;
+    }
+
+    /* Linux 从 echo_id 取回原 skb。用空的经典帧回送，避免复用非法载荷或标志。 */
+    can_event_t const echo = {
+        .type = CAN_EVENT_SEND_FAILED,
+        .tag = echo_id,
+        .timestamp_us = can_timestamp_us(),
+    };
+    return gs_usb_encode_event(p_gs, &echo, p_buf, capacity, p_length);
 }
 
 /**
@@ -1342,6 +1376,12 @@ gs_usb_encode_event (gs_usb_t * p_gs,
 
     *p_length = out_len;
     return true;
+}
+
+uint32_t
+gs_usb_requested_seq (gs_usb_t const * p_gs)
+{
+    return atomic_load_explicit(&p_gs->pending_seq, memory_order_acquire);
 }
 
 uint32_t

@@ -167,4 +167,31 @@ void test_null_arguments_in_update_are_ignored (void)
     led_policy_update(&policy, 500U, NULL);
 }
 
+void test_activity_lights_hold_independently_across_wrap_and_error_is_steady (void)
+{
+    led_policy_t policy;
+    led_policy_input_t input = { .rx_activity = true };
+    uint32_t const now = UINT32_MAX - 15U;
+    expect_init_led_calls();
+    led_policy_init(&policy, now);
+
+    led_set_Expect(LED_CAN_RX, true);
+    led_policy_update(&policy, now, &input);
+    input.rx_activity = false;
+    input.tx_activity = true;
+    input.can_error = true;
+    led_set_Expect(LED_ERROR, true);
+    led_set_Expect(LED_CAN_TX, true);
+    led_policy_update(&policy, now + 20U, &input);
+
+    input.tx_activity = false;
+    led_policy_update(&policy, now + 49U, &input);
+    led_set_Expect(LED_CAN_RX, false);
+    led_policy_update(&policy, now + 50U, &input);
+    input.can_error = false;
+    led_set_Expect(LED_ERROR, false);
+    led_set_Expect(LED_CAN_TX, false);
+    led_policy_update(&policy, now + 70U, &input);
+}
+
 /*** end of file ***/

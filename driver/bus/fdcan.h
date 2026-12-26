@@ -3,6 +3,9 @@
 
 #include <stdint.h>
 
+/** @brief 仅由 CAN 所有者任务调用，完成 bus-off 后的物理脱离，不依赖事件消费。 */
+void fdcan_service_bus_off(void);
+
 /** @brief 从最近一次成功启动起的 FDCAN IRQ 最大执行周期数，任意上下文可读。
  *  @return DWT CYCCNT 记录的最大周期数。 */
 uint32_t fdcan_irq_max_cycles(void);

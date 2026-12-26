@@ -2218,4 +2218,39 @@ void test_send_failed_echoes_tag_to_release_host_tx_slot (void)
     }
 }
 
+void test_listen_mode_rejects_valid_tx_without_retry_and_releases_an_identified_echo (void)
+{
+    gs_usb_t gs;
+    gs_usb_init(&gs);
+    start_channel_classic(&gs, false);
+    usb_control_request_t const setup = make_ctrl_req(BREQ_MODE, 0U, 8U, false);
+    uint8_t mode_payload[8] = { 1U, 0U, 0U, 0U, 1U };
+    can_config_t expected = EXPECTED_CLASSIC_CFG;
+    expected.modes = CAN_MODE_LISTEN_ONLY;
+    can_capabilities_ExpectAndReturn(&FULL_CAPS);
+    TEST_ASSERT_TRUE(gs_usb_on_control(&gs, &setup, mode_payload, NULL));
+    can_start_ExpectAndReturn(&expected, true);
+    gs_usb_process_control(&gs);
+
+    uint8_t frame[GS_USB_FRAME_LEN_CLASSIC] = { 7U, 0U, 0U, 0U, 0x12U };
+    TEST_ASSERT_EQUAL_INT(GS_USB_TX_REJECTED, gs_usb_submit_host_frame(&gs, frame, sizeof(frame)));
+    TEST_ASSERT_EQUAL_UINT32(1U, gs_usb_rejected_frame_count(&gs));
+
+    uint8_t out[GS_USB_FRAME_LEN_CLASSIC];
+    uint32_t out_len = 0U;
+    can_timestamp_us_ExpectAndReturn(1U);
+    can_get_status_Stub(stub_can_get_status);
+    TEST_ASSERT_TRUE(gs_usb_encode_rejected_echo(&gs, frame, sizeof(frame), out, sizeof(out), &out_len));
+    TEST_ASSERT_EQUAL_UINT32(sizeof(out), out_len);
+    uint8_t const empty_echo[GS_USB_FRAME_LEN_CLASSIC] = { 7U };
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(empty_echo, out, sizeof(out));
+
+    TEST_ASSERT_FALSE(gs_usb_encode_rejected_echo(&gs, frame, 11U, out, sizeof(out), &out_len));
+    frame[9] = 1U;
+    TEST_ASSERT_FALSE(gs_usb_encode_rejected_echo(&gs, frame, sizeof(frame), out, sizeof(out), &out_len));
+    frame[9] = 0U;
+    memset(frame, 0xFF, 4U);
+    TEST_ASSERT_FALSE(gs_usb_encode_rejected_echo(&gs, frame, sizeof(frame), out, sizeof(out), &out_len));
+}
+
 /*** end of file ***/

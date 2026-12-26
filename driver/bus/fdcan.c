@@ -343,7 +343,7 @@ bool can_send(can_frame_t const * p_frame, uint32_t tag)
     return accepted;
 }
 
-bool can_receive(can_event_t * p_event)
+void fdcan_service_bus_off(void)
 {
     if (s_detach_pending)
     {
@@ -351,6 +351,11 @@ bool can_receive(can_event_t * p_event)
         can_port_disconnect();
         s_detach_pending = false;
     }
+}
+
+bool can_receive(can_event_t * p_event)
+{
+    fdcan_service_bus_off();
     return (p_event != NULL) && fdcan_ring_pop(&s_ring, p_event);
 }
 

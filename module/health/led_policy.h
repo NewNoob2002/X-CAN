@@ -5,11 +5,14 @@
 #include <stdint.h>
 
 /**
- * M1 指示灯策略输入。
+ * 健康状态和本周期内的 CAN 活动。
  */
 typedef struct
 {
     bool clock_fault;
+    bool can_error;
+    bool rx_activity;
+    bool tx_activity;
 } led_policy_input_t;
 
 /**
@@ -18,8 +21,12 @@ typedef struct
 typedef struct
 {
     uint32_t last_toggle_ms;
+    uint32_t last_rx_ms;
+    uint32_t last_tx_ms;
     bool     b_status_on;
     bool     b_error_on;
+    bool     b_rx_on;
+    bool     b_tx_on;
 } led_policy_t;
 
 /**

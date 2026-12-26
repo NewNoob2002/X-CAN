@@ -1,6 +1,5 @@
 /*
- * CAN 所有者任务与 USB 回调的绑定。M2 由本任务同时处理两个方向，
- * M3 再把 CAN→主机拆到 usb_tx 任务。
+ * 同一 CAN 所有者任务处理 USB 双向数据、启停与诊断，避免 can_start 与 can_receive 并发。
  */
 #include "can_task.h"
 
@@ -9,6 +8,7 @@
 
 #include "can_if.h"
 #include "ctrl_proto.h"
+#include "fdcan.h"
 #include "gs_usb.h"
 #include "osal_if.h"
 #include "usb_can_link.h"
@@ -28,6 +28,7 @@ static atomic_bool s_termination_on;
 /* USB 中断与本任务写、system 任务读。 */
 static atomic_bool s_usb_ready;
 static atomic_bool s_usb_init_failed;
+static atomic_bool s_can_init_failed;
 static _Atomic uint32_t s_usb_changes;
 
 _Static_assert(CTRL_PROTO_CAN_STATE_ERROR_ACTIVE == (uint32_t)CAN_STATE_ERROR_ACTIVE, "state");
@@ -52,11 +53,44 @@ static void collect_status(ctrl_proto_status_t * p_status)
     };
 }
 
+/** @brief 拼接周期统计与应答时的控制器状态。 @param p_diag 输出。 */
+static void collect_can_diag(ctrl_proto_can_diag_t * p_diag)
+{
+    can_status_t can;
+    can_diag_stats_t stats;
+    can_get_status(&can);
+    usb_can_link_diag_stats(&s_link, &stats);
+    *p_diag = (ctrl_proto_can_diag_t){
+        .can_state = (uint8_t)can.state,
+        .bus_load_permille = stats.bus_load_permille,
+        .tx_errors = can.tx_errors,
+        .rx_errors = can.rx_errors,
+        .rx_dropped = can.rx_dropped,
+        .tx_failed = can.tx_failed,
+        .bus_off_count = can.bus_off_count,
+        .err_stuff = can.protocol_errors[CAN_ERROR_STUFF],
+        .err_form = can.protocol_errors[CAN_ERROR_FORM],
+        .err_ack = can.protocol_errors[CAN_ERROR_ACK],
+        .err_bit_recessive = can.protocol_errors[CAN_ERROR_BIT_RECESSIVE],
+        .err_bit_dominant = can.protocol_errors[CAN_ERROR_BIT_DOMINANT],
+        .err_crc = can.protocol_errors[CAN_ERROR_CRC],
+        .rx_frames = stats.rx_frames,
+        .tx_frames = stats.tx_frames,
+        .rx_fps = stats.rx_fps,
+        .tx_fps = stats.tx_fps,
+    };
+}
+
 static bool on_control(usb_control_request_t const * p_request, uint8_t * p_data,
                        uint32_t * p_length)
 {
     if (p_request->interface_number == (uint8_t)USB_INTERFACE_CAN)
     {
+        /* 停止请求发布后，只有重新配置或唤醒的 USB 会话可以登记启动。 */
+        if (!atomic_load(&s_usb_ready))
+        {
+            return false;
+        }
         bool const accepted = gs_usb_on_control(&s_gs, p_request, p_data, p_length);
 
         if (accepted && !p_request->device_to_host)
@@ -66,10 +100,19 @@ static bool on_control(usb_control_request_t const * p_request, uint8_t * p_data
         return accepted;
     }
 
-    ctrl_proto_status_t status;
-    collect_status(&status);
-    /* M3-3 接入 can_diag 后再传入诊断快照并在 s_info.capabilities 置 CAN_DIAG 位。 */
-    return ctrl_proto_on_control(p_request, p_data, p_length, &s_info, &status, NULL);
+    if (p_request->request == CTRL_PROTO_REQ_GET_CAN_DIAG)
+    {
+        ctrl_proto_can_diag_t diag;
+        collect_can_diag(&diag);
+        return ctrl_proto_on_control(p_request, p_data, p_length, &s_info, NULL, &diag);
+    }
+    if (p_request->request == CTRL_PROTO_REQ_GET_STATUS)
+    {
+        ctrl_proto_status_t status;
+        collect_status(&status);
+        return ctrl_proto_on_control(p_request, p_data, p_length, &s_info, &status, NULL);
+    }
+    return ctrl_proto_on_control(p_request, p_data, p_length, &s_info, NULL, NULL);
 }
 
 static void on_ready(bool ready)
@@ -92,6 +135,12 @@ static void on_bulk_sent(void)
     osal_notify_from_isr(OSAL_TASK_CAN);
 }
 
+/** @brief FDCAN ISR 已发布事件或释放发送空间。 */
+static void on_can_event(void)
+{
+    osal_notify_from_isr(OSAL_TASK_CAN);
+}
+
 static void can_task(void * p_argument)
 {
     static usb_callbacks_t const callbacks = {
@@ -103,7 +152,11 @@ static void can_task(void * p_argument)
 
     (void)p_argument;
 
-    /* 在任务内启动：此时调度器已运行，USB 中断可以安全地通知任务。 */
+    /* 先初始化 CAN，再允许 USB 中断登记请求。失去 CAN 时 USB 仍提供诊断。 */
+    if (!can_init(on_can_event))
+    {
+        atomic_store(&s_can_init_failed, true);
+    }
     if (s_usb_enabled && !usb_init(&callbacks))
     {
         atomic_store(&s_usb_init_failed, true);
@@ -111,6 +164,7 @@ static void can_task(void * p_argument)
 
     for (;;)
     {
+        fdcan_service_bus_off();
         osal_notify_wait(usb_can_link_step(&s_link));
     }
 }
@@ -122,7 +176,7 @@ void can_task_create(uint32_t const p_unique_id[3], bool usb_enabled)
         .fw_minor = XCAN_FW_VERSION_MINOR,
         .fw_patch = XCAN_FW_VERSION_PATCH,
         .hw_revision = XCAN_HW_REVISION,
-        .capabilities = 0U,
+        .capabilities = CTRL_PROTO_CAP_CAN_DIAG,
     };
     _Static_assert(sizeof(s_info.device_id) == 3U * sizeof(uint32_t), "device id length");
     (void)memcpy(s_info.device_id, p_unique_id, sizeof(s_info.device_id));
@@ -145,4 +199,14 @@ void can_task_usb_state(can_task_usb_state_t * p_state)
     p_state->changes = atomic_load(&s_usb_changes);
     p_state->ready = atomic_load(&s_usb_ready);
     p_state->init_failed = atomic_load(&s_usb_init_failed);
+}
+
+bool can_task_init_failed(void)
+{
+    return atomic_load(&s_can_init_failed);
+}
+
+void can_task_take_activity(bool * p_rx, bool * p_tx)
+{
+    usb_can_link_take_activity(&s_link, p_rx, p_tx);
 }
