@@ -127,7 +127,10 @@ timing_cycles_per_bit (can_timing_t const * p_timing)
                   + (uint64_t)p_timing->phase_seg1
                   + (uint64_t)p_timing->phase_seg2;
 
-    return sat_mul_u64((uint64_t)p_timing->brp, tq);
+    uint64_t cycles = sat_mul_u64((uint64_t)p_timing->brp, tq);
+
+    /* 在此钳位一次，使逐帧计算无需 64 位除法即可证明不溢出。 */
+    return (cycles > UINT32_MAX) ? UINT32_MAX : cycles;
 }
 
 /**
@@ -175,7 +178,7 @@ advance_window (can_diag_t * p_diag, uint32_t now_us)
 }
 
 /**
- * @brief 计算单帧在线路上占用的 CAN 内核时钟周期数（饱和防溢出）。
+ * @brief 计算单帧在线路上占用的 CAN 内核时钟周期数。
  *
  * @param p_diag 已配置的诊断实例。
  * @param p_frame CAN 帧。
@@ -189,12 +192,9 @@ frame_bus_cycles (can_diag_t const * p_diag, can_frame_t const * p_frame)
 
     can_diag_frame_bits(p_frame, &nom_bits, &data_bits);
 
-    uint64_t nom_cycles  = sat_mul_u64((uint64_t)nom_bits,
-                                       p_diag->nom_cycles_per_bit);
-    uint64_t data_cycles = sat_mul_u64((uint64_t)data_bits,
-                                       p_diag->data_cycles_per_bit);
-
-    return sat_add_u64(nom_cycles, data_cycles);
+    /* 单帧不足 1000 位，每位周期数已钳位至 32 位，乘积与和远小于 2^64。 */
+    return ((uint64_t)nom_bits * p_diag->nom_cycles_per_bit)
+           + ((uint64_t)data_bits * p_diag->data_cycles_per_bit);
 }
 
 /**
