@@ -33,6 +33,7 @@
 #define GS_CAN_FEATURE_HW_TIMESTAMP  (1U << 4)
 #define GS_CAN_FEATURE_FD            (1U << 8)
 #define GS_CAN_FEATURE_BT_CONST_EXT  (1U << 10)
+#define GS_CAN_FEATURE_BERR_REPORTING (1U << 12)
 #define GS_CAN_FEATURE_GET_STATE     (1U << 13)
 
 #define GS_CAN_FLAG_OVERFLOW       (1U << 0)
@@ -50,6 +51,32 @@
 #define LINUX_CAN_ERR_FLAG         0x20000000U
 #define LINUX_CAN_SFF_MASK         0x000007FFU
 #define LINUX_CAN_EFF_MASK         0x1FFFFFFFU
+
+/* Linux SocketCAN 错误帧常量（include/uapi/linux/can/error.h）。 */
+#define LINUX_CAN_ERR_DLC                8U
+#define LINUX_CAN_ERR_CRTL               0x00000004U
+#define LINUX_CAN_ERR_PROT               0x00000008U
+#define LINUX_CAN_ERR_ACK                0x00000020U
+#define LINUX_CAN_ERR_BUSOFF             0x00000040U
+#define LINUX_CAN_ERR_BUSERROR           0x00000080U
+#define LINUX_CAN_ERR_CNT                0x00000200U
+
+#define LINUX_CAN_ERR_CRTL_RX_WARNING    0x04U
+#define LINUX_CAN_ERR_CRTL_TX_WARNING    0x08U
+#define LINUX_CAN_ERR_CRTL_RX_PASSIVE    0x10U
+#define LINUX_CAN_ERR_CRTL_TX_PASSIVE    0x20U
+#define LINUX_CAN_ERR_CRTL_ACTIVE        0x40U
+
+#define LINUX_CAN_ERR_PROT_FORM          0x02U
+#define LINUX_CAN_ERR_PROT_STUFF         0x04U
+#define LINUX_CAN_ERR_PROT_BIT0          0x08U
+#define LINUX_CAN_ERR_PROT_BIT1          0x10U
+#define LINUX_CAN_ERR_PROT_TX            0x80U
+
+#define LINUX_CAN_ERR_PROT_LOC_CRC_SEQ   0x08U
+
+#define LINUX_CAN_ERR_WARNING_THRESHOLD  96U
+#define LINUX_CAN_ERR_PASSIVE_THRESHOLD  128U
 
 /* 控制请求固定长度。 */
 #define GS_LEN_HOST_FORMAT         4U
@@ -92,8 +119,7 @@ copy_request_default (gs_usb_pending_request_t * p_dst,
 /**
  * @brief 根据 CAN 能力表计算上报给主机的 gs_usb 能力位图。
  *
- * 仅上报本固件真实支持的能力，绝不上报 IDENTIFY/USER_ID/TERMINATION/
- * PAD_PKTS/BERR_REPORTING。
+ * 仅上报本固件真实支持的能力，绝不上报 IDENTIFY/USER_ID/TERMINATION/PAD_PKTS。
  *
  * @param p_caps CAN 能力表指针。
  * @return gs_usb feature 位图。
@@ -121,6 +147,11 @@ build_feature_mask (can_capabilities_t const * p_caps)
     if (0U != (p_caps->modes & CAN_MODE_FD))
     {
         features |= GS_CAN_FEATURE_FD | GS_CAN_FEATURE_BT_CONST_EXT;
+    }
+
+    if (0U != (p_caps->modes & CAN_MODE_BUS_ERRORS))
+    {
+        features |= GS_CAN_FEATURE_BERR_REPORTING;
     }
 
     return features;
@@ -157,6 +188,11 @@ build_start_flags_mask (can_capabilities_t const * p_caps)
     if (0U != (p_caps->modes & CAN_MODE_FD))
     {
         allowed |= GS_CAN_FEATURE_FD;
+    }
+
+    if (0U != (p_caps->modes & CAN_MODE_BUS_ERRORS))
+    {
+        allowed |= GS_CAN_FEATURE_BERR_REPORTING;
     }
 
     return allowed;
@@ -406,6 +442,11 @@ handle_mode_request (gs_usb_t * p_gs, uint8_t const * p_data)
         req.config.data   = p_gs->staged_data;
     }
 
+    if (0U != (flags & GS_CAN_FEATURE_BERR_REPORTING))
+    {
+        req.config.modes |= CAN_MODE_BUS_ERRORS;
+    }
+
     publish_pending_request(p_gs, &req);
     return true;
 }
@@ -498,6 +539,7 @@ gs_usb_init (gs_usb_t * p_gs)
         atomic_init(&p_gs->session_id, 0U);
         atomic_init(&p_gs->rejected_frames, 0U);
         p_gs->copy_request = copy_request_default;
+        p_gs->rx_can_state = CAN_STATE_ERROR_ACTIVE;
     }
 }
 
@@ -944,41 +986,221 @@ gs_usb_submit_host_frame (gs_usb_t * p_gs,
     return GS_USB_TX_OK;
 }
 
-bool
-gs_usb_poll_can_event (gs_usb_t * p_gs,
-                       uint8_t * p_buf,
-                       uint32_t capacity,
-                       uint32_t * p_length)
+/**
+ * @brief 按 Linux error.h 与 gs_usb.c(gs_update_state) 约定编码 CAN_EVENT_ERROR。
+ *
+ * @param[in,out] p_gs 协议实例指针（更新 rx_can_state 跟踪）。
+ * @param p_err CAN 错误事件载荷。
+ * @param[out] p_can_id 编码后的 SocketCAN 错误帧 can_id。
+ * @param[out] p_err_data 8 字节错误帧数据区（调用前已清零）。
+ */
+static void
+encode_error_event (gs_usb_t * p_gs,
+                    can_error_t const * p_err,
+                    uint32_t * p_can_id,
+                    uint8_t p_err_data[LINUX_CAN_ERR_DLC])
 {
-    if ((NULL == p_gs) || (NULL == p_buf) || (NULL == p_length))
+    uint32_t can_id = LINUX_CAN_ERR_FLAG | LINUX_CAN_ERR_CNT;
+
+    /*
+     * Linux gs_usb 驱动的 gs_update_state() 见到 CAN_ERR_CRTL 时会按 data[1]
+     * 改写 dev->can.state 并递增状态计数；仅有协议错误而状态未变时绝不置
+     * CAN_ERR_CRTL 或 CAN_ERR_BUSOFF，否则会误改主机状态或重复计数。
+     */
+    bool b_report_state = (CAN_ERROR_NONE == p_err->protocol)
+                          || (p_err->state != p_gs->rx_can_state);
+
+    if (b_report_state)
+    {
+        switch (p_err->state)
+        {
+            case CAN_STATE_BUS_OFF:
+                can_id |= LINUX_CAN_ERR_BUSOFF;
+                break;
+
+            case CAN_STATE_ERROR_WARNING:
+                can_id |= LINUX_CAN_ERR_CRTL;
+
+                if (p_err->tx_errors >= LINUX_CAN_ERR_WARNING_THRESHOLD)
+                {
+                    p_err_data[1] |= LINUX_CAN_ERR_CRTL_TX_WARNING;
+                }
+
+                if (p_err->rx_errors >= LINUX_CAN_ERR_WARNING_THRESHOLD)
+                {
+                    p_err_data[1] |= LINUX_CAN_ERR_CRTL_RX_WARNING;
+                }
+
+                /*
+                 * 若读取错误计数前计数已短暂回落至阈值以下，仍须置 TX/RX 之一，
+                 * 否则 gs_update_state() 会落入 else 分支误判回 ERROR_ACTIVE。
+                 */
+                if (0U == p_err_data[1])
+                {
+                    p_err_data[1] = (p_err->rx_errors > p_err->tx_errors)
+                                    ? LINUX_CAN_ERR_CRTL_RX_WARNING
+                                    : LINUX_CAN_ERR_CRTL_TX_WARNING;
+                }
+                break;
+
+            case CAN_STATE_ERROR_PASSIVE:
+                can_id |= LINUX_CAN_ERR_CRTL;
+
+                if (p_err->tx_errors >= LINUX_CAN_ERR_PASSIVE_THRESHOLD)
+                {
+                    p_err_data[1] |= LINUX_CAN_ERR_CRTL_TX_PASSIVE;
+                }
+
+                if (p_err->rx_errors >= LINUX_CAN_ERR_PASSIVE_THRESHOLD)
+                {
+                    p_err_data[1] |= LINUX_CAN_ERR_CRTL_RX_PASSIVE;
+                }
+
+                /* 硬件 REC 仅 7 位饱和（如 M_CAN REC=127 且 RP=1）时同样保底区分。 */
+                if (0U == p_err_data[1])
+                {
+                    p_err_data[1] = (p_err->rx_errors > p_err->tx_errors)
+                                    ? LINUX_CAN_ERR_CRTL_RX_PASSIVE
+                                    : LINUX_CAN_ERR_CRTL_TX_PASSIVE;
+                }
+                break;
+
+            case CAN_STATE_ERROR_ACTIVE:
+                can_id |= LINUX_CAN_ERR_CRTL;
+                p_err_data[1] = LINUX_CAN_ERR_CRTL_ACTIVE;
+                break;
+
+            case CAN_STATE_STOPPED:
+            default:
+                break;
+        }
+
+        p_gs->rx_can_state = p_err->state;
+    }
+
+    switch (p_err->protocol)
+    {
+        case CAN_ERROR_NONE:
+            break;
+
+        case CAN_ERROR_STUFF:
+            can_id |= LINUX_CAN_ERR_PROT | LINUX_CAN_ERR_BUSERROR;
+            p_err_data[2] |= LINUX_CAN_ERR_PROT_STUFF;
+            if (p_err->transmitting)
+            {
+                p_err_data[2] |= LINUX_CAN_ERR_PROT_TX;
+            }
+            break;
+
+        case CAN_ERROR_FORM:
+            can_id |= LINUX_CAN_ERR_PROT | LINUX_CAN_ERR_BUSERROR;
+            p_err_data[2] |= LINUX_CAN_ERR_PROT_FORM;
+            if (p_err->transmitting)
+            {
+                p_err_data[2] |= LINUX_CAN_ERR_PROT_TX;
+            }
+            break;
+
+        case CAN_ERROR_ACK:
+            can_id |= LINUX_CAN_ERR_ACK | LINUX_CAN_ERR_BUSERROR;
+            break;
+
+        case CAN_ERROR_BIT_RECESSIVE:
+            can_id |= LINUX_CAN_ERR_PROT | LINUX_CAN_ERR_BUSERROR;
+            p_err_data[2] |= LINUX_CAN_ERR_PROT_BIT1;
+            if (p_err->transmitting)
+            {
+                p_err_data[2] |= LINUX_CAN_ERR_PROT_TX;
+            }
+            break;
+
+        case CAN_ERROR_BIT_DOMINANT:
+            can_id |= LINUX_CAN_ERR_PROT | LINUX_CAN_ERR_BUSERROR;
+            p_err_data[2] |= LINUX_CAN_ERR_PROT_BIT0;
+            if (p_err->transmitting)
+            {
+                p_err_data[2] |= LINUX_CAN_ERR_PROT_TX;
+            }
+            break;
+
+        case CAN_ERROR_CRC:
+            can_id |= LINUX_CAN_ERR_PROT | LINUX_CAN_ERR_BUSERROR;
+            p_err_data[3] = LINUX_CAN_ERR_PROT_LOC_CRC_SEQ;
+            if (p_err->transmitting)
+            {
+                p_err_data[2] |= LINUX_CAN_ERR_PROT_TX;
+            }
+            break;
+
+        default:
+            break;
+    }
+
+    p_err_data[6] = p_err->tx_errors;
+    p_err_data[7] = p_err->rx_errors;
+    *p_can_id     = can_id;
+}
+
+uint32_t
+gs_usb_max_frame_length (gs_usb_t const * p_gs)
+{
+    if (NULL == p_gs)
+    {
+        return 0U;
+    }
+
+    uint32_t active = atomic_load_explicit(&p_gs->active_flags,
+                                           memory_order_acquire);
+    bool b_fd_mode  = (0U != (active & ACTIVE_FLAG_FD));
+    bool b_hw_ts    = (0U != (active & ACTIVE_FLAG_HW_TIMESTAMP));
+
+    if (b_fd_mode)
+    {
+        return b_hw_ts ? GS_USB_FRAME_LEN_FD_TS : GS_USB_FRAME_LEN_FD;
+    }
+
+    return b_hw_ts ? GS_USB_FRAME_LEN_CLASSIC_TS : GS_USB_FRAME_LEN_CLASSIC;
+}
+
+bool
+gs_usb_encode_event (gs_usb_t * p_gs,
+                     can_event_t const * p_event,
+                     uint8_t * p_buf,
+                     uint32_t capacity,
+                     uint32_t * p_length)
+{
+    if ((NULL == p_gs)
+        || (NULL == p_event)
+        || (NULL == p_buf)
+        || (NULL == p_length))
     {
         return false;
+    }
+
+    bool b_is_error = false;
+
+    switch (p_event->type)
+    {
+        case CAN_EVENT_RECEIVED:
+        case CAN_EVENT_SENT:
+        case CAN_EVENT_SEND_FAILED:
+            break;
+
+        case CAN_EVENT_ERROR:
+            b_is_error = true;
+            break;
+
+        default:
+            return false;
     }
 
     uint32_t active  = atomic_load_explicit(&p_gs->active_flags,
                                             memory_order_acquire);
     uint32_t session = atomic_load_explicit(&p_gs->session_id,
                                             memory_order_acquire);
-    bool b_fd_mode   = (0U != (active & ACTIVE_FLAG_FD));
     bool b_hw_ts     = (0U != (active & ACTIVE_FLAG_HW_TIMESTAMP));
-    uint32_t max_len = b_fd_mode
-                       ? (b_hw_ts ? GS_USB_FRAME_LEN_FD_TS : GS_USB_FRAME_LEN_FD)
-                       : (b_hw_ts ? GS_USB_FRAME_LEN_CLASSIC_TS : GS_USB_FRAME_LEN_CLASSIC);
-
-    /* 先确认输出缓冲足够容纳当前模式的最大帧长，避免取走事件后无法编码而丢失。 */
-    if (capacity < max_len)
-    {
-        return false;
-    }
-
-    can_event_t event;
-
-    if (!can_receive(&event))
-    {
-        return false;
-    }
-
-    bool b_is_fd = (0U != (event.frame.flags & CAN_FRAME_FD));
+    /* 错误帧始终按经典帧编码（DLC=8、不带 FD 标志）。 */
+    bool b_is_fd     = !b_is_error && (0U != (p_event->frame.flags & CAN_FRAME_FD));
     uint32_t out_len = b_is_fd
                        ? (b_hw_ts ? GS_USB_FRAME_LEN_FD_TS : GS_USB_FRAME_LEN_FD)
                        : (b_hw_ts ? GS_USB_FRAME_LEN_CLASSIC_TS : GS_USB_FRAME_LEN_CLASSIC);
@@ -992,6 +1214,7 @@ gs_usb_poll_can_event (gs_usb_t * p_gs,
     {
         p_gs->rx_session_id   = session;
         p_gs->last_rx_dropped = 0U;
+        p_gs->rx_can_state    = CAN_STATE_ERROR_ACTIVE;
     }
 
     uint8_t wire_flags = 0U;
@@ -1004,76 +1227,109 @@ gs_usb_poll_can_event (gs_usb_t * p_gs,
         wire_flags |= GS_CAN_FLAG_OVERFLOW;
     }
 
-    uint32_t echo_id = (CAN_EVENT_SENT == event.type)
-                       ? event.tag
-                       : GS_HOST_FRAME_ECHO_ID_RX;
+    uint32_t echo_id     = GS_HOST_FRAME_ECHO_ID_RX;
     uint32_t wire_can_id = 0U;
+    uint8_t  wire_dlc    = 0U;
 
-    if (0U != (event.frame.flags & CAN_FRAME_EXTENDED))
-    {
-        wire_can_id = (event.frame.id & LINUX_CAN_EFF_MASK) | LINUX_CAN_EFF_FLAG;
-    }
-    else
-    {
-        wire_can_id = event.frame.id & LINUX_CAN_SFF_MASK;
-    }
-
-    uint8_t wire_dlc = 0U;
     memset(p_buf, 0, (size_t)out_len);
 
-    if (b_is_fd)
+    if (b_is_error)
     {
-        uint8_t data_len = (event.frame.length <= CAN_DATA_MAX)
-                           ? event.frame.length
-                           : (uint8_t)CAN_DATA_MAX;
-
-        wire_flags |= GS_CAN_FLAG_FD;
-
-        if (0U != (event.frame.flags & CAN_FRAME_BRS))
-        {
-            wire_flags |= GS_CAN_FLAG_BRS;
-        }
-
-        if (0U != (event.frame.flags & CAN_FRAME_ESI))
-        {
-            wire_flags |= GS_CAN_FLAG_ESI;
-        }
-
-        wire_dlc = fd_len_to_dlc(data_len);
-
-        if (data_len > 0U)
-        {
-            memcpy(&p_buf[GS_USB_HEADER_LEN], event.frame.data, (size_t)data_len);
-        }
-
-        if (b_hw_ts)
-        {
-            byte_order_store_le32(&p_buf[GS_USB_FRAME_LEN_FD], event.timestamp_us);
-        }
-    }
-    else
-    {
-        uint8_t data_len = (event.frame.length <= 8U) ? event.frame.length : 8U;
-
-        wire_dlc = data_len;
-
-        if (0U != (event.frame.flags & CAN_FRAME_REMOTE))
-        {
-            wire_can_id |= LINUX_CAN_RTR_FLAG;
-        }
-        else if (data_len > 0U)
-        {
-            memcpy(&p_buf[GS_USB_HEADER_LEN], event.frame.data, (size_t)data_len);
-        }
-        else
-        {
-            /* 零长度经典帧数据区已清零。 */
-        }
+        wire_dlc = LINUX_CAN_ERR_DLC;
+        encode_error_event(p_gs,
+                           &p_event->error,
+                           &wire_can_id,
+                           &p_buf[GS_USB_HEADER_LEN]);
 
         if (b_hw_ts)
         {
             byte_order_store_le32(&p_buf[GS_USB_FRAME_LEN_CLASSIC],
-                                  event.timestamp_us);
+                                  p_event->timestamp_us);
+        }
+    }
+    else
+    {
+        /*
+         * CAN_EVENT_SEND_FAILED 必须回送原 echo_id，否则 Linux gs_usb 驱动的
+         * 发送槽（echo_skb）会永久泄漏。Linux 驱动会将其计为已发送，这是
+         * gs_usb 线协议限制；真实发送失败次数由控制接口 GET_CAN_DIAG.tx_failed 提供。
+         */
+        if ((CAN_EVENT_SENT == p_event->type)
+            || (CAN_EVENT_SEND_FAILED == p_event->type))
+        {
+            echo_id = p_event->tag;
+        }
+
+        if (0U != (p_event->frame.flags & CAN_FRAME_EXTENDED))
+        {
+            wire_can_id = (p_event->frame.id & LINUX_CAN_EFF_MASK) | LINUX_CAN_EFF_FLAG;
+        }
+        else
+        {
+            wire_can_id = p_event->frame.id & LINUX_CAN_SFF_MASK;
+        }
+
+        if (b_is_fd)
+        {
+            uint8_t data_len = (p_event->frame.length <= CAN_DATA_MAX)
+                               ? p_event->frame.length
+                               : (uint8_t)CAN_DATA_MAX;
+
+            wire_flags |= GS_CAN_FLAG_FD;
+
+            if (0U != (p_event->frame.flags & CAN_FRAME_BRS))
+            {
+                wire_flags |= GS_CAN_FLAG_BRS;
+            }
+
+            if (0U != (p_event->frame.flags & CAN_FRAME_ESI))
+            {
+                wire_flags |= GS_CAN_FLAG_ESI;
+            }
+
+            wire_dlc = fd_len_to_dlc(data_len);
+
+            if (data_len > 0U)
+            {
+                memcpy(&p_buf[GS_USB_HEADER_LEN],
+                       p_event->frame.data,
+                       (size_t)data_len);
+            }
+
+            if (b_hw_ts)
+            {
+                byte_order_store_le32(&p_buf[GS_USB_FRAME_LEN_FD],
+                                      p_event->timestamp_us);
+            }
+        }
+        else
+        {
+            uint8_t data_len = (p_event->frame.length <= 8U)
+                               ? p_event->frame.length
+                               : 8U;
+
+            wire_dlc = data_len;
+
+            if (0U != (p_event->frame.flags & CAN_FRAME_REMOTE))
+            {
+                wire_can_id |= LINUX_CAN_RTR_FLAG;
+            }
+            else if (data_len > 0U)
+            {
+                memcpy(&p_buf[GS_USB_HEADER_LEN],
+                       p_event->frame.data,
+                       (size_t)data_len);
+            }
+            else
+            {
+                /* 零长度经典帧数据区已清零。 */
+            }
+
+            if (b_hw_ts)
+            {
+                byte_order_store_le32(&p_buf[GS_USB_FRAME_LEN_CLASSIC],
+                                      p_event->timestamp_us);
+            }
         }
     }
 

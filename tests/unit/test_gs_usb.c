@@ -114,9 +114,6 @@ static can_frame_t         g_last_sent_frame;
 static uint32_t            g_last_sent_tag = 0U;
 static can_status_t        g_mock_status;
 static uint32_t            g_get_status_calls = 0U;
-static can_event_t         g_mock_event;
-static bool                g_has_mock_event = false;
-static uint32_t            g_receive_calls = 0U;
 
 void setUp (void)
 {
@@ -131,9 +128,6 @@ void setUp (void)
     g_last_sent_tag      = 0U;
     memset(&g_mock_status, 0, sizeof(g_mock_status));
     g_get_status_calls   = 0U;
-    memset(&g_mock_event, 0, sizeof(g_mock_event));
-    g_has_mock_event     = false;
-    g_receive_calls      = 0U;
 }
 
 void tearDown (void)
@@ -313,23 +307,6 @@ stub_can_get_status (can_status_t * p_status, int num_calls)
     *p_status = g_mock_status;
 }
 
-static bool
-stub_can_receive (can_event_t * p_event, int num_calls)
-{
-    (void)num_calls;
-    TEST_ASSERT_NOT_NULL(p_event);
-    g_receive_calls++;
-
-    if (!g_has_mock_event)
-    {
-        return false;
-    }
-
-    *p_event         = g_mock_event;
-    g_has_mock_event = false;
-    return true;
-}
-
 void test_host_format_accepts_le_magic_and_rejects_invalid_cases (void)
 {
     gs_usb_t gs;
@@ -486,7 +463,8 @@ void test_bt_const_and_ext_exact_wire_bytes_and_feature_bits (void)
             { CAN_MODE_LISTEN_ONLY, { 0x11U, 0x20U, 0x00U, 0x00U } },
             { CAN_MODE_LOOPBACK,    { 0x12U, 0x20U, 0x00U, 0x00U } },
             { CAN_MODE_ONE_SHOT,    { 0x18U, 0x20U, 0x00U, 0x00U } },
-            { CAN_MODE_FD,          { 0x10U, 0x25U, 0x00U, 0x00U } }  /* +FD +BT_CONST_EXT */
+            { CAN_MODE_FD,          { 0x10U, 0x25U, 0x00U, 0x00U } }, /* +FD +BT_CONST_EXT */
+            { CAN_MODE_BUS_ERRORS,  { 0x10U, 0x30U, 0x00U, 0x00U } }  /* +BERR_REPORTING(bit12) */
         };
         size_t i = 0U;
 
@@ -1482,12 +1460,24 @@ void test_device_to_host_four_frame_lengths_and_all_fd_dlcs (void)
     can_status_t ok_status = { .state = CAN_STATE_ERROR_ACTIVE, .rx_errors = 0U, .tx_errors = 0U, .rx_dropped = 0U };
 
     gs_usb_init(&gs);
-    can_receive_Stub(stub_can_receive);
     can_get_status_Stub(stub_can_get_status);
     g_mock_status = ok_status;
 
+    /* NULL 参数防护。 */
+    TEST_ASSERT_EQUAL_UINT32(0U, gs_usb_max_frame_length(NULL));
+    {
+        can_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = CAN_EVENT_RECEIVED;
+        TEST_ASSERT_FALSE(gs_usb_encode_event(NULL, &ev, out, sizeof(out), &out_len));
+        TEST_ASSERT_FALSE(gs_usb_encode_event(&gs, NULL, out, sizeof(out), &out_len));
+        TEST_ASSERT_FALSE(gs_usb_encode_event(&gs, &ev, NULL, sizeof(out), &out_len));
+        TEST_ASSERT_FALSE(gs_usb_encode_event(&gs, &ev, out, sizeof(out), NULL));
+    }
+
     /* 1. 经典 RX 无时间戳：20 字节。 */
     start_channel_classic(&gs, false);
+    TEST_ASSERT_EQUAL_UINT32(20U, gs_usb_max_frame_length(&gs));
     {
         can_event_t ev;
         uint8_t const expected[20] = {
@@ -1498,25 +1488,22 @@ void test_device_to_host_four_frame_lengths_and_all_fd_dlcs (void)
         };
 
         memset(&ev, 0, sizeof(ev));
-        ev.type         = CAN_EVENT_RECEIVED;
-        ev.timestamp_us = 0x11223344U;
-        ev.frame.id     = 0x555U;
-        ev.frame.flags  = 0U;
-        ev.frame.length = 3U;
+        ev.type          = CAN_EVENT_RECEIVED;
+        ev.timestamp_us  = 0x11223344U;
+        ev.frame.id      = 0x555U;
+        ev.frame.flags   = 0U;
+        ev.frame.length  = 3U;
         ev.frame.data[0] = 0xCAU;
         ev.frame.data[1] = 0xFEU;
         ev.frame.data[2] = 0xBAU;
 
-        /* 缓冲不足 20 字节时提前返回 false，不调用 can_receive。 */
-        g_receive_calls = 0U;
-        TEST_ASSERT_FALSE(gs_usb_poll_can_event(&gs, out, 19U, &out_len));
-        TEST_ASSERT_EQUAL_UINT32(0U, g_receive_calls);
-
-        g_mock_event     = ev;
-        g_has_mock_event = true;
+        /* 缓冲不足 20 字节时直接失败且不读取状态。 */
+        g_get_status_calls = 0U;
+        TEST_ASSERT_FALSE(gs_usb_encode_event(&gs, &ev, out, 19U, &out_len));
+        TEST_ASSERT_EQUAL_UINT32(0U, g_get_status_calls);
 
         memset(out, 0xEEU, sizeof(out));
-        TEST_ASSERT_TRUE(gs_usb_poll_can_event(&gs, out, 20U, &out_len));
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, 20U, &out_len));
         TEST_ASSERT_EQUAL_UINT32(20U, out_len);
         TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
         TEST_ASSERT_EQUAL_HEX8(0xEEU, out[20]);
@@ -1524,6 +1511,7 @@ void test_device_to_host_four_frame_lengths_and_all_fd_dlcs (void)
 
     /* 2. 经典 TX echo + HW_TIMESTAMP + 扩展远程帧：24 字节。 */
     start_channel_classic(&gs, true);
+    TEST_ASSERT_EQUAL_UINT32(24U, gs_usb_max_frame_length(&gs));
     {
         can_event_t ev;
         uint8_t const expected[24] = {
@@ -1542,20 +1530,16 @@ void test_device_to_host_four_frame_lengths_and_all_fd_dlcs (void)
         ev.frame.flags  = CAN_FRAME_EXTENDED | CAN_FRAME_REMOTE;
         ev.frame.length = 5U;
 
-        g_receive_calls = 0U;
-        TEST_ASSERT_FALSE(gs_usb_poll_can_event(&gs, out, 23U, &out_len));
-        TEST_ASSERT_EQUAL_UINT32(0U, g_receive_calls);
+        TEST_ASSERT_FALSE(gs_usb_encode_event(&gs, &ev, out, 23U, &out_len));
 
-        g_mock_event     = ev;
-        g_has_mock_event = true;
-
-        TEST_ASSERT_TRUE(gs_usb_poll_can_event(&gs, out, 24U, &out_len));
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, 24U, &out_len));
         TEST_ASSERT_EQUAL_UINT32(24U, out_len);
         TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
     }
 
     /* 3. FD RX 无时间戳：76 字节（BRS | ESI，64 字节载荷）。 */
     start_channel_fd(&gs, false);
+    TEST_ASSERT_EQUAL_UINT32(76U, gs_usb_max_frame_length(&gs));
     {
         can_event_t ev;
         uint8_t expected[76];
@@ -1584,30 +1568,22 @@ void test_device_to_host_four_frame_lengths_and_all_fd_dlcs (void)
             expected[12U + i] = i;
         }
 
-        g_receive_calls = 0U;
-        TEST_ASSERT_FALSE(gs_usb_poll_can_event(&gs, out, 75U, &out_len));
-        TEST_ASSERT_EQUAL_UINT32(0U, g_receive_calls);
+        TEST_ASSERT_FALSE(gs_usb_encode_event(&gs, &ev, out, 75U, &out_len));
 
-        g_mock_event     = ev;
-        g_has_mock_event = true;
-
-        TEST_ASSERT_TRUE(gs_usb_poll_can_event(&gs, out, 76U, &out_len));
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, 76U, &out_len));
         TEST_ASSERT_EQUAL_UINT32(76U, out_len);
         TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
     }
 
     /* 4. FD TX echo + HW_TIMESTAMP：80 字节，并遍历全部 16 个 FD DLC 编码。 */
     start_channel_fd(&gs, true);
+    TEST_ASSERT_EQUAL_UINT32(80U, gs_usb_max_frame_length(&gs));
     {
         uint8_t const fd_lens[16] = {
             0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U,
             8U, 12U, 16U, 20U, 24U, 32U, 48U, 64U
         };
         uint8_t dlc = 0U;
-
-        g_receive_calls = 0U;
-        TEST_ASSERT_FALSE(gs_usb_poll_can_event(&gs, out, 79U, &out_len));
-        TEST_ASSERT_EQUAL_UINT32(0U, g_receive_calls);
 
         for (dlc = 0U; dlc < 16U; dlc++)
         {
@@ -1639,17 +1615,15 @@ void test_device_to_host_four_frame_lengths_and_all_fd_dlcs (void)
                 expected[12U + k] = (uint8_t)(0x80U + k);
             }
 
-            g_mock_event     = ev;
-            g_has_mock_event = true;
+            if (0U == dlc)
+            {
+                TEST_ASSERT_FALSE(gs_usb_encode_event(&gs, &ev, out, 79U, &out_len));
+            }
 
-            TEST_ASSERT_TRUE(gs_usb_poll_can_event(&gs, out, 80U, &out_len));
+            TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, 80U, &out_len));
             TEST_ASSERT_EQUAL_UINT32(80U, out_len);
             TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
         }
-
-        /* 无事件时返回 false。 */
-        g_has_mock_event = false;
-        TEST_ASSERT_FALSE(gs_usb_poll_can_event(&gs, out, 80U, &out_len));
     }
 }
 
@@ -1712,9 +1686,9 @@ void test_overflow_flag_reported_once_per_rx_dropped_increase (void)
     can_status_t st;
 
     memset(&rx_ev, 0, sizeof(rx_ev));
-    rx_ev.type         = CAN_EVENT_RECEIVED;
-    rx_ev.frame.id     = 0x10U;
-    rx_ev.frame.length = 1U;
+    rx_ev.type          = CAN_EVENT_RECEIVED;
+    rx_ev.frame.id      = 0x10U;
+    rx_ev.frame.length  = 1U;
     rx_ev.frame.data[0] = 0x5AU;
 
     memset(&tx_ev, 0, sizeof(tx_ev));
@@ -1725,54 +1699,523 @@ void test_overflow_flag_reported_once_per_rx_dropped_increase (void)
 
     gs_usb_init(&gs);
     start_channel_classic(&gs, false);
-    can_receive_Stub(stub_can_receive);
     can_get_status_Stub(stub_can_get_status);
 
     /* 1. rx_dropped == 0 -> OVERFLOW 不置位。 */
     st = (can_status_t){ .state = CAN_STATE_ERROR_ACTIVE, .rx_errors = 0U, .tx_errors = 0U, .rx_dropped = 0U };
-    g_mock_status    = st;
-    g_mock_event     = rx_ev;
-    g_has_mock_event = true;
-    TEST_ASSERT_TRUE(gs_usb_poll_can_event(&gs, out, sizeof(out), &out_len));
+    g_mock_status = st;
+    TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &rx_ev, out, sizeof(out), &out_len));
     TEST_ASSERT_EQUAL_HEX8(0x00U, out[10]);
 
     /* 2. rx_dropped 增至 3 -> 下一个上送帧置 OVERFLOW(bit0) 一次。 */
-    st.rx_dropped    = 3U;
-    g_mock_status    = st;
-    g_mock_event     = rx_ev;
-    g_has_mock_event = true;
-    TEST_ASSERT_TRUE(gs_usb_poll_can_event(&gs, out, sizeof(out), &out_len));
+    st.rx_dropped = 3U;
+    g_mock_status = st;
+    TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &rx_ev, out, sizeof(out), &out_len));
     TEST_ASSERT_EQUAL_HEX8(0x01U, out[10]);
 
     /* 3. rx_dropped 保持 3 -> 后续帧不再置 OVERFLOW。 */
-    g_mock_event     = rx_ev;
-    g_has_mock_event = true;
-    TEST_ASSERT_TRUE(gs_usb_poll_can_event(&gs, out, sizeof(out), &out_len));
+    TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &rx_ev, out, sizeof(out), &out_len));
     TEST_ASSERT_EQUAL_HEX8(0x00U, out[10]);
 
     /* 4. rx_dropped 再增至 4 -> 在紧随其后的 TX echo 帧上再次置 OVERFLOW 一次。 */
-    st.rx_dropped    = 4U;
-    g_mock_status    = st;
-    g_mock_event     = tx_ev;
-    g_has_mock_event = true;
-    TEST_ASSERT_TRUE(gs_usb_poll_can_event(&gs, out, sizeof(out), &out_len));
+    st.rx_dropped = 4U;
+    g_mock_status = st;
+    TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &tx_ev, out, sizeof(out), &out_len));
     TEST_ASSERT_EQUAL_HEX8(0x01U, out[10]);
 
     /* 5. 重启通道后 rx_dropped 归零，不得误报 OVERFLOW；随后再增加至 1 时正常上报。 */
     start_channel_classic(&gs, false);
-    st.rx_dropped    = 0U;
-    g_mock_status    = st;
-    g_mock_event     = rx_ev;
-    g_has_mock_event = true;
-    TEST_ASSERT_TRUE(gs_usb_poll_can_event(&gs, out, sizeof(out), &out_len));
+    st.rx_dropped = 0U;
+    g_mock_status = st;
+    TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &rx_ev, out, sizeof(out), &out_len));
     TEST_ASSERT_EQUAL_HEX8(0x00U, out[10]);
 
-    st.rx_dropped    = 1U;
-    g_mock_status    = st;
-    g_mock_event     = rx_ev;
-    g_has_mock_event = true;
-    TEST_ASSERT_TRUE(gs_usb_poll_can_event(&gs, out, sizeof(out), &out_len));
+    st.rx_dropped = 1U;
+    g_mock_status = st;
+    TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &rx_ev, out, sizeof(out), &out_len));
     TEST_ASSERT_EQUAL_HEX8(0x01U, out[10]);
+}
+
+void test_berr_reporting_enabled_disabled_and_unsupported (void)
+{
+    gs_usb_t gs;
+    usb_control_request_t bt_req   = make_ctrl_req(BREQ_BITTIMING, 0U, 20U, false);
+    usb_control_request_t mode_req = make_ctrl_req(BREQ_MODE, 0U, 8U, false);
+    uint8_t bt_buf[20];
+    uint8_t start_berr[8]    = { 0x01U, 0x00U, 0x00U, 0x00U, 0x00U, 0x10U, 0x00U, 0x00U };
+    uint8_t start_no_berr[8] = { 0x01U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U };
+    can_capabilities_t berr_caps = FULL_CAPS;
+    can_config_t expected_berr   = EXPECTED_CLASSIC_CFG;
+
+    berr_caps.modes    |= CAN_MODE_BUS_ERRORS;
+    expected_berr.modes = CAN_MODE_BUS_ERRORS;
+
+    gs_usb_init(&gs);
+    memcpy(bt_buf, VALID_NOMINAL_BT, sizeof(bt_buf));
+    can_capabilities_ExpectAndReturn(&berr_caps);
+    TEST_ASSERT_TRUE(gs_usb_on_control(&gs, &bt_req, bt_buf, NULL));
+
+    /* 1. 能力支持 + START 携带 BERR_REPORTING(bit12) -> 映射到 CAN_MODE_BUS_ERRORS。 */
+    can_capabilities_ExpectAndReturn(&berr_caps);
+    TEST_ASSERT_TRUE(gs_usb_on_control(&gs, &mode_req, start_berr, NULL));
+    can_start_ExpectAndReturn(&expected_berr, true);
+    gs_usb_process_control(&gs);
+
+    /* 2. 能力支持 + START 未携带 BERR_REPORTING -> modes 不含 CAN_MODE_BUS_ERRORS。 */
+    can_capabilities_ExpectAndReturn(&berr_caps);
+    TEST_ASSERT_TRUE(gs_usb_on_control(&gs, &mode_req, start_no_berr, NULL));
+    can_start_ExpectAndReturn(&EXPECTED_CLASSIC_CFG, true);
+    gs_usb_process_control(&gs);
+
+    /* 3. 能力不支持 CAN_MODE_BUS_ERRORS + START 携带 BERR_REPORTING -> STALL。 */
+    can_capabilities_ExpectAndReturn(&FULL_CAPS);
+    TEST_ASSERT_FALSE(gs_usb_on_control(&gs, &mode_req, start_berr, NULL));
+}
+
+void test_error_frame_state_changes_exact_linux_bytes (void)
+{
+    gs_usb_t gs;
+    uint8_t out[32];
+    uint32_t out_len = 0U;
+
+    gs_usb_init(&gs);
+    can_get_status_Stub(stub_can_get_status);
+    g_mock_status = (can_status_t){ .state = CAN_STATE_ERROR_ACTIVE };
+
+    /* FD + HW_TIMESTAMP 模式下错误帧仍为 24 字节经典格式且不带 FD 标志。 */
+    start_channel_fd(&gs, true);
+
+    /* 1. TX WARNING (TEC=96, REC=10)：can_id = ERR|CNT|CRTL = 0x20000204，data[1]=0x08。 */
+    {
+        can_event_t ev = {
+            .type         = CAN_EVENT_ERROR,
+            .timestamp_us = 0x11223344U,
+            .error        = {
+                .state     = CAN_STATE_ERROR_WARNING,
+                .protocol  = CAN_ERROR_NONE,
+                .tx_errors = 96U,
+                .rx_errors = 10U
+            }
+        };
+        uint8_t const expected[24] = {
+            0xFFU, 0xFFU, 0xFFU, 0xFFU, /* echo_id = RX */
+            0x04U, 0x02U, 0x00U, 0x20U, /* CAN_ERR_FLAG | CAN_ERR_CNT | CAN_ERR_CRTL */
+            0x08U, 0x00U, 0x00U, 0x00U, /* dlc=8, ch=0, flags=0(无 FD), res=0 */
+            0x00U, 0x08U, 0x00U, 0x00U, /* data[1]=CAN_ERR_CRTL_TX_WARNING */
+            0x00U, 0x00U, 0x60U, 0x0AU, /* data[6]=96, data[7]=10 */
+            0x44U, 0x33U, 0x22U, 0x11U  /* timestamp_us */
+        };
+
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, sizeof(out), &out_len));
+        TEST_ASSERT_EQUAL_UINT32(24U, out_len);
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
+    }
+
+    /* 2. RX WARNING (TEC=4, REC=96)：data[1]=0x04 (RX_WARNING)。 */
+    {
+        can_event_t ev = {
+            .type         = CAN_EVENT_ERROR,
+            .timestamp_us = 0x01020304U,
+            .error        = {
+                .state     = CAN_STATE_ERROR_WARNING,
+                .protocol  = CAN_ERROR_NONE,
+                .tx_errors = 4U,
+                .rx_errors = 96U
+            }
+        };
+        uint8_t const expected[24] = {
+            0xFFU, 0xFFU, 0xFFU, 0xFFU,
+            0x04U, 0x02U, 0x00U, 0x20U,
+            0x08U, 0x00U, 0x00U, 0x00U,
+            0x00U, 0x04U, 0x00U, 0x00U, /* data[1]=CAN_ERR_CRTL_RX_WARNING */
+            0x00U, 0x00U, 0x04U, 0x60U,
+            0x04U, 0x03U, 0x02U, 0x01U
+        };
+
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, sizeof(out), &out_len));
+        TEST_ASSERT_EQUAL_UINT32(24U, out_len);
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
+    }
+
+    /* 3. TX+RX WARNING (TEC=100, REC=104)：data[1]=0x0C (TX|RX_WARNING)。 */
+    {
+        can_event_t ev = {
+            .type         = CAN_EVENT_ERROR,
+            .timestamp_us = 0x00000001U,
+            .error        = {
+                .state     = CAN_STATE_ERROR_WARNING,
+                .protocol  = CAN_ERROR_NONE,
+                .tx_errors = 100U,
+                .rx_errors = 104U
+            }
+        };
+        uint8_t const expected[24] = {
+            0xFFU, 0xFFU, 0xFFU, 0xFFU,
+            0x04U, 0x02U, 0x00U, 0x20U,
+            0x08U, 0x00U, 0x00U, 0x00U,
+            0x00U, 0x0CU, 0x00U, 0x00U,
+            0x00U, 0x00U, 0x64U, 0x68U,
+            0x01U, 0x00U, 0x00U, 0x00U
+        };
+
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, sizeof(out), &out_len));
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
+    }
+
+    /* 4. TX PASSIVE (TEC=128, REC=0)：data[1]=0x20 (TX_PASSIVE)。 */
+    {
+        can_event_t ev = {
+            .type         = CAN_EVENT_ERROR,
+            .timestamp_us = 0x00000002U,
+            .error        = {
+                .state     = CAN_STATE_ERROR_PASSIVE,
+                .protocol  = CAN_ERROR_NONE,
+                .tx_errors = 128U,
+                .rx_errors = 0U
+            }
+        };
+        uint8_t const expected[24] = {
+            0xFFU, 0xFFU, 0xFFU, 0xFFU,
+            0x04U, 0x02U, 0x00U, 0x20U,
+            0x08U, 0x00U, 0x00U, 0x00U,
+            0x00U, 0x20U, 0x00U, 0x00U,
+            0x00U, 0x00U, 0x80U, 0x00U,
+            0x02U, 0x00U, 0x00U, 0x00U
+        };
+
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, sizeof(out), &out_len));
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
+    }
+
+    /* 5. RX PASSIVE (TEC=8, REC=128)：data[1]=0x10 (RX_PASSIVE)。 */
+    {
+        can_event_t ev = {
+            .type         = CAN_EVENT_ERROR,
+            .timestamp_us = 0x00000003U,
+            .error        = {
+                .state     = CAN_STATE_ERROR_PASSIVE,
+                .protocol  = CAN_ERROR_NONE,
+                .tx_errors = 8U,
+                .rx_errors = 128U
+            }
+        };
+        uint8_t const expected[24] = {
+            0xFFU, 0xFFU, 0xFFU, 0xFFU,
+            0x04U, 0x02U, 0x00U, 0x20U,
+            0x08U, 0x00U, 0x00U, 0x00U,
+            0x00U, 0x10U, 0x00U, 0x00U,
+            0x00U, 0x00U, 0x08U, 0x80U,
+            0x03U, 0x00U, 0x00U, 0x00U
+        };
+
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, sizeof(out), &out_len));
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
+    }
+
+    /* 6. M_CAN REC 7 位饱和（TEC=0, REC=127）仍保底映射为 RX_PASSIVE(0x10)。 */
+    {
+        can_event_t ev = {
+            .type         = CAN_EVENT_ERROR,
+            .timestamp_us = 0x00000004U,
+            .error        = {
+                .state     = CAN_STATE_ERROR_PASSIVE,
+                .protocol  = CAN_ERROR_NONE,
+                .tx_errors = 0U,
+                .rx_errors = 127U
+            }
+        };
+        uint8_t const expected[24] = {
+            0xFFU, 0xFFU, 0xFFU, 0xFFU,
+            0x04U, 0x02U, 0x00U, 0x20U,
+            0x08U, 0x00U, 0x00U, 0x00U,
+            0x00U, 0x10U, 0x00U, 0x00U,
+            0x00U, 0x00U, 0x00U, 0x7FU,
+            0x04U, 0x00U, 0x00U, 0x00U
+        };
+
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, sizeof(out), &out_len));
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
+    }
+
+    /* 7. BUS_OFF (TEC=255, REC=12)：can_id = ERR|CNT|BUSOFF = 0x20000240，无 CRTL。 */
+    {
+        can_event_t ev = {
+            .type         = CAN_EVENT_ERROR,
+            .timestamp_us = 0x00000005U,
+            .error        = {
+                .state     = CAN_STATE_BUS_OFF,
+                .protocol  = CAN_ERROR_NONE,
+                .tx_errors = 255U,
+                .rx_errors = 12U
+            }
+        };
+        uint8_t const expected[24] = {
+            0xFFU, 0xFFU, 0xFFU, 0xFFU,
+            0x40U, 0x02U, 0x00U, 0x20U, /* CAN_ERR_FLAG | CAN_ERR_CNT | CAN_ERR_BUSOFF */
+            0x08U, 0x00U, 0x00U, 0x00U,
+            0x00U, 0x00U, 0x00U, 0x00U,
+            0x00U, 0x00U, 0xFFU, 0x0CU,
+            0x05U, 0x00U, 0x00U, 0x00U
+        };
+
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, sizeof(out), &out_len));
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
+    }
+
+    /* 8. 恢复到 ERROR_ACTIVE (TEC=90, REC=16)：can_id=0x20000204，data[1]=0x40 (CRTL_ACTIVE)。 */
+    {
+        can_event_t ev = {
+            .type         = CAN_EVENT_ERROR,
+            .timestamp_us = 0x00000006U,
+            .error        = {
+                .state     = CAN_STATE_ERROR_ACTIVE,
+                .protocol  = CAN_ERROR_NONE,
+                .tx_errors = 90U,
+                .rx_errors = 16U
+            }
+        };
+        uint8_t const expected[24] = {
+            0xFFU, 0xFFU, 0xFFU, 0xFFU,
+            0x04U, 0x02U, 0x00U, 0x20U,
+            0x08U, 0x00U, 0x00U, 0x00U,
+            0x00U, 0x40U, 0x00U, 0x00U, /* data[1]=CAN_ERR_CRTL_ACTIVE */
+            0x00U, 0x00U, 0x5AU, 0x10U,
+            0x06U, 0x00U, 0x00U, 0x00U
+        };
+
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, sizeof(out), &out_len));
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
+    }
+}
+
+void test_error_frame_protocol_errors_and_no_crtl_when_state_unchanged (void)
+{
+    gs_usb_t gs;
+    uint8_t out[24];
+    uint32_t out_len = 0U;
+
+    gs_usb_init(&gs);
+    can_get_status_Stub(stub_can_get_status);
+    g_mock_status = (can_status_t){ .state = CAN_STATE_ERROR_ACTIVE };
+    start_channel_classic(&gs, false);
+
+    /* 六类协议错误在状态未变（保持 ERROR_ACTIVE）时均不得置 CAN_ERR_CRTL。 */
+    {
+        struct
+        {
+            can_error_type_t protocol;
+            bool             transmitting;
+            uint8_t          tec;
+            uint8_t          rec;
+            uint8_t          expected[20];
+        } const cases[] = {
+            /* 1. STUFF (RX): can_id=ERR|CNT|BUSERROR|PROT=0x20000288, data[2]=0x04 */
+            {
+                CAN_ERROR_STUFF, false, 0U, 8U,
+                {
+                    0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                    0x88U, 0x02U, 0x00U, 0x20U,
+                    0x08U, 0x00U, 0x00U, 0x00U,
+                    0x00U, 0x00U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x08U
+                }
+            },
+            /* 2. STUFF (TX): data[2]=STUFF(0x04)|PROT_TX(0x80)=0x84 */
+            {
+                CAN_ERROR_STUFF, true, 8U, 0U,
+                {
+                    0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                    0x88U, 0x02U, 0x00U, 0x20U,
+                    0x08U, 0x00U, 0x00U, 0x00U,
+                    0x00U, 0x00U, 0x84U, 0x00U, 0x00U, 0x00U, 0x08U, 0x00U
+                }
+            },
+            /* 3. FORM (RX): data[2]=0x02 */
+            {
+                CAN_ERROR_FORM, false, 0U, 16U,
+                {
+                    0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                    0x88U, 0x02U, 0x00U, 0x20U,
+                    0x08U, 0x00U, 0x00U, 0x00U,
+                    0x00U, 0x00U, 0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x10U
+                }
+            },
+            /* 4. ACK (TX): can_id=ERR|CNT|BUSERROR|ACK=0x200002A0, data[2..3]=0 */
+            {
+                CAN_ERROR_ACK, true, 24U, 0U,
+                {
+                    0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                    0xA0U, 0x02U, 0x00U, 0x20U,
+                    0x08U, 0x00U, 0x00U, 0x00U,
+                    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x18U, 0x00U
+                }
+            },
+            /* 5. BIT_RECESSIVE (TX): data[2]=BIT1(0x10)|PROT_TX(0x80)=0x90 */
+            {
+                CAN_ERROR_BIT_RECESSIVE, true, 32U, 0U,
+                {
+                    0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                    0x88U, 0x02U, 0x00U, 0x20U,
+                    0x08U, 0x00U, 0x00U, 0x00U,
+                    0x00U, 0x00U, 0x90U, 0x00U, 0x00U, 0x00U, 0x20U, 0x00U
+                }
+            },
+            /* 6. BIT_DOMINANT (TX): data[2]=BIT0(0x08)|PROT_TX(0x80)=0x88 */
+            {
+                CAN_ERROR_BIT_DOMINANT, true, 40U, 0U,
+                {
+                    0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                    0x88U, 0x02U, 0x00U, 0x20U,
+                    0x08U, 0x00U, 0x00U, 0x00U,
+                    0x00U, 0x00U, 0x88U, 0x00U, 0x00U, 0x00U, 0x28U, 0x00U
+                }
+            },
+            /* 7. CRC (RX): data[3]=LOC_CRC_SEQ(0x08) */
+            {
+                CAN_ERROR_CRC, false, 0U, 32U,
+                {
+                    0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                    0x88U, 0x02U, 0x00U, 0x20U,
+                    0x08U, 0x00U, 0x00U, 0x00U,
+                    0x00U, 0x00U, 0x00U, 0x08U, 0x00U, 0x00U, 0x00U, 0x20U
+                }
+            }
+        };
+        size_t i = 0U;
+
+        for (i = 0U; i < (sizeof(cases) / sizeof(cases[0])); i++)
+        {
+            can_event_t ev = {
+                .type  = CAN_EVENT_ERROR,
+                .error = {
+                    .state        = CAN_STATE_ERROR_ACTIVE,
+                    .protocol     = cases[i].protocol,
+                    .transmitting = cases[i].transmitting,
+                    .tx_errors    = cases[i].tec,
+                    .rx_errors    = cases[i].rec
+                }
+            };
+
+            TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, 20U, &out_len));
+            TEST_ASSERT_EQUAL_UINT32(20U, out_len);
+            TEST_ASSERT_EQUAL_HEX8_ARRAY(cases[i].expected, out, 20U);
+        }
+    }
+
+    /*
+     * 处于 ERROR_WARNING 状态后，再发生仅有协议错误（状态仍为 ERROR_WARNING）的事件：
+     * 1. 首次进入 ERROR_WARNING 同时带 STUFF 错误 -> 带 CAN_ERR_CRTL(0x04) + PROT + BUSERROR；
+     * 2. 紧接着仍处于 ERROR_WARNING 的 FORM 错误 -> 绝不得带 CAN_ERR_CRTL（data[1]=0），
+     *    否则 Linux gs_update_state() 会重复计数或误把主机状态改回 ERROR_ACTIVE。
+     */
+    {
+        can_event_t ev_enter_warn = {
+            .type  = CAN_EVENT_ERROR,
+            .error = {
+                .state        = CAN_STATE_ERROR_WARNING,
+                .protocol     = CAN_ERROR_STUFF,
+                .transmitting = true,
+                .tx_errors    = 96U,
+                .rx_errors    = 0U
+            }
+        };
+        uint8_t const exp_enter_warn[20] = {
+            0xFFU, 0xFFU, 0xFFU, 0xFFU,
+            0x8CU, 0x02U, 0x00U, 0x20U, /* ERR|CNT|BUSERROR|PROT|CRTL */
+            0x08U, 0x00U, 0x00U, 0x00U,
+            0x00U, 0x08U, 0x84U, 0x00U, 0x00U, 0x00U, 0x60U, 0x00U
+        };
+        can_event_t ev_stay_warn = {
+            .type  = CAN_EVENT_ERROR,
+            .error = {
+                .state        = CAN_STATE_ERROR_WARNING,
+                .protocol     = CAN_ERROR_FORM,
+                .transmitting = false,
+                .tx_errors    = 104U,
+                .rx_errors    = 0U
+            }
+        };
+        uint8_t const exp_stay_warn[20] = {
+            0xFFU, 0xFFU, 0xFFU, 0xFFU,
+            0x88U, 0x02U, 0x00U, 0x20U, /* 无 CAN_ERR_CRTL(bit2) */
+            0x08U, 0x00U, 0x00U, 0x00U,
+            0x00U, 0x00U, 0x02U, 0x00U, 0x00U, 0x00U, 0x68U, 0x00U
+        };
+
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev_enter_warn, out, 20U, &out_len));
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(exp_enter_warn, out, 20U);
+
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev_stay_warn, out, 20U, &out_len));
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(exp_stay_warn, out, 20U);
+    }
+}
+
+void test_send_failed_echoes_tag_to_release_host_tx_slot (void)
+{
+    gs_usb_t gs;
+    uint8_t out[80];
+    uint32_t out_len = 0U;
+
+    gs_usb_init(&gs);
+    can_get_status_Stub(stub_can_get_status);
+    g_mock_status = (can_status_t){ .state = CAN_STATE_ERROR_ACTIVE };
+
+    /* 1. 经典单次发送失败：必须原样回送 echo_id = tag。 */
+    start_channel_classic(&gs, false);
+    {
+        can_event_t ev = {
+            .type         = CAN_EVENT_SEND_FAILED,
+            .tag          = 5U,
+            .timestamp_us = 0x12345678U,
+            .frame        = {
+                .id     = 0x123U,
+                .flags  = 0U,
+                .length = 2U,
+                .data   = { 0xAAU, 0xBBU }
+            }
+        };
+        uint8_t const expected[20] = {
+            0x05U, 0x00U, 0x00U, 0x00U, /* echo_id = 5 */
+            0x23U, 0x01U, 0x00U, 0x00U, /* can_id = 0x123 */
+            0x02U, 0x00U, 0x00U, 0x00U, /* dlc=2 */
+            0xAAU, 0xBBU, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U
+        };
+
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, sizeof(out), &out_len));
+        TEST_ASSERT_EQUAL_UINT32(20U, out_len);
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
+    }
+
+    /* 2. FD + HW_TIMESTAMP 发送失败：回送 echo_id = tag，80 字节。 */
+    start_channel_fd(&gs, true);
+    {
+        can_event_t ev = {
+            .type         = CAN_EVENT_SEND_FAILED,
+            .tag          = 9U,
+            .timestamp_us = 0xDEADBEEFU,
+            .frame        = {
+                .id     = 0x456U,
+                .flags  = CAN_FRAME_FD | CAN_FRAME_BRS,
+                .length = 12U,
+                .data   = { 1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U }
+            }
+        };
+        uint8_t expected[80];
+        memset(expected, 0, sizeof(expected));
+        expected[0]  = 0x09U; /* echo_id = 9 */
+        expected[4]  = 0x56U;
+        expected[5]  = 0x04U;
+        expected[8]  = 9U;    /* DLC 9 -> 12B */
+        expected[10] = 0x06U; /* FD | BRS */
+        memcpy(&expected[12], ev.frame.data, 12U);
+        expected[76] = 0xEFU;
+        expected[77] = 0xBEU;
+        expected[78] = 0xADU;
+        expected[79] = 0xDEU;
+
+        TEST_ASSERT_TRUE(gs_usb_encode_event(&gs, &ev, out, sizeof(out), &out_len));
+        TEST_ASSERT_EQUAL_UINT32(80U, out_len);
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, out, sizeof(expected));
+    }
 }
 
 /*** end of file ***/

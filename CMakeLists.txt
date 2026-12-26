@@ -176,3 +176,7 @@ add_library(fdcan STATIC driver/bus/fdcan.c driver/bus/fdcan_logic.c driver/bus/
 target_include_directories(fdcan PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
 target_link_libraries(fdcan PUBLIC xcan_interface PRIVATE stm32g431 bsp)
 target_compile_options(fdcan PRIVATE -Wall -Wextra -Werror -mgeneral-regs-only)
+add_library(can_diag STATIC module/can_diag/can_diag.c)
+target_include_directories(can_diag PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/can_diag")
+target_link_libraries(can_diag PUBLIC xcan_interface)
+target_compile_options(can_diag PRIVATE -Wall -Wextra -Werror)

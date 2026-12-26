@@ -68,7 +68,8 @@ static bool on_control(usb_control_request_t const * p_request, uint8_t * p_data
 
     ctrl_proto_status_t status;
     collect_status(&status);
-    return ctrl_proto_on_control(p_request, p_data, p_length, &s_info, &status);
+    /* M3-3 接入 can_diag 后再传入诊断快照并在 s_info.capabilities 置 CAN_DIAG 位。 */
+    return ctrl_proto_on_control(p_request, p_data, p_length, &s_info, &status, NULL);
 }
 
 static void on_ready(bool ready)

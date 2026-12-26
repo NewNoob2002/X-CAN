@@ -9,6 +9,8 @@ _Static_assert(CTRL_PROTO_INFO_LEN <= USB_CONTROL_DATA_MAX,
                "GET_INFO payload exceeds USB control buffer limit");
 _Static_assert(CTRL_PROTO_STATUS_LEN <= USB_CONTROL_DATA_MAX,
                "GET_STATUS payload exceeds USB control buffer limit");
+_Static_assert(CTRL_PROTO_CAN_DIAG_LEN <= USB_CONTROL_DATA_MAX,
+               "GET_CAN_DIAG payload exceeds USB control buffer limit");
 
 /**
  * @brief 将完整应答按 wLength 截断后写入控制传输缓冲。
@@ -54,7 +56,8 @@ ctrl_proto_on_control (usb_control_request_t const * p_request,
                        uint8_t * p_data,
                        uint32_t * p_length,
                        ctrl_proto_info_t const * p_info,
-                       ctrl_proto_status_t const * p_status)
+                       ctrl_proto_status_t const * p_status,
+                       ctrl_proto_can_diag_t const * p_can_diag)
 {
     if ((NULL == p_request) || (NULL == p_length))
     {
@@ -116,6 +119,41 @@ ctrl_proto_on_control (usb_control_request_t const * p_request,
 
             return write_in_response(payload,
                                      CTRL_PROTO_STATUS_LEN,
+                                     p_request->length,
+                                     p_data,
+                                     p_length);
+        }
+
+        case CTRL_PROTO_REQ_GET_CAN_DIAG:
+        {
+            if (!p_request->device_to_host || (NULL == p_can_diag))
+            {
+                return false;
+            }
+
+            uint8_t payload[CTRL_PROTO_CAN_DIAG_LEN];
+
+            payload[0] = p_can_diag->can_state;
+            payload[1] = 0U; /* reserved0 */
+            byte_order_store_le16(&payload[2], p_can_diag->bus_load_permille);
+            byte_order_store_le32(&payload[4], p_can_diag->tx_errors);
+            byte_order_store_le32(&payload[8], p_can_diag->rx_errors);
+            byte_order_store_le32(&payload[12], p_can_diag->rx_dropped);
+            byte_order_store_le32(&payload[16], p_can_diag->tx_failed);
+            byte_order_store_le32(&payload[20], p_can_diag->bus_off_count);
+            byte_order_store_le32(&payload[24], p_can_diag->err_stuff);
+            byte_order_store_le32(&payload[28], p_can_diag->err_form);
+            byte_order_store_le32(&payload[32], p_can_diag->err_ack);
+            byte_order_store_le32(&payload[36], p_can_diag->err_bit_recessive);
+            byte_order_store_le32(&payload[40], p_can_diag->err_bit_dominant);
+            byte_order_store_le32(&payload[44], p_can_diag->err_crc);
+            byte_order_store_le32(&payload[48], p_can_diag->rx_frames);
+            byte_order_store_le32(&payload[52], p_can_diag->tx_frames);
+            byte_order_store_le32(&payload[56], p_can_diag->rx_fps);
+            byte_order_store_le32(&payload[60], p_can_diag->tx_fps);
+
+            return write_in_response(payload,
+                                     CTRL_PROTO_CAN_DIAG_LEN,
                                      p_request->length,
                                      p_data,
                                      p_length);

@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "can_if.h"
 #include "osal_if.h"
 
 void usb_can_link_init(usb_can_link_t * p_link, gs_usb_t * p_gs)
@@ -114,10 +115,25 @@ static void can_to_host(usb_can_link_t * p_link)
     }
     if (p_link->tx_length == 0U)
     {
+        uint32_t const min_cap = gs_usb_max_frame_length(p_link->p_gs);
+
+        /* 取事件前先检查容量，避免取出事件后无法编码而丢失。 */
+        if ((min_cap == 0U) || (sizeof(p_link->tx_buffer) < min_cap))
+        {
+            return;
+        }
+
+        can_event_t event;
+
+        if (!can_receive(&event))
+        {
+            return;
+        }
+
         uint32_t length = 0U;
 
-        if (!gs_usb_poll_can_event(p_link->p_gs, p_link->tx_buffer, sizeof(p_link->tx_buffer),
-                                   &length))
+        if (!gs_usb_encode_event(p_link->p_gs, &event, p_link->tx_buffer,
+                                 sizeof(p_link->tx_buffer), &length))
         {
             return;
         }
