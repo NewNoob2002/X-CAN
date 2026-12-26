@@ -112,6 +112,8 @@ void board_clock_init(void)
 
     RCC->CFGR &= ~(RCC_CFGR_HPRE | RCC_CFGR_PPRE1 | RCC_CFGR_PPRE2);
     (void)RCC->CFGR;
+    /* RM0440 §7.4.26：FDCANSEL=01 选择 PLLQ。 */
+    RCC->CCIPR = (RCC->CCIPR & ~RCC_CCIPR_FDCANSEL) | RCC_CCIPR_FDCANSEL_0;
     RCC->CR |= RCC_CR_CSSON;
 }
 

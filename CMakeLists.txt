@@ -170,3 +170,9 @@ target_compile_options(can_backend PRIVATE -Wall -Wextra -Werror)
 target_sources(xcan_app PRIVATE app/fw/can_task.c app/fw/usb_can_link.c)
 # gs_usb 依赖 CAN 后端，链接顺序须在其后。
 target_link_libraries(xcan_app PRIVATE gs_usb ctrl_proto usb_cherry can_backend)
+
+# M3-1 默认编译硬件后端，M3-3 再选择它链接进 App。
+add_library(fdcan STATIC driver/bus/fdcan.c driver/bus/fdcan_logic.c driver/bus/can_timestamp.c)
+target_include_directories(fdcan PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(fdcan PUBLIC xcan_interface PRIVATE stm32g431 bsp)
+target_compile_options(fdcan PRIVATE -Wall -Wextra -Werror -mgeneral-regs-only)

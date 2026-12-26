@@ -1,7 +1,7 @@
 #ifndef XCAN_CAN_FDCAN_LIMITS_H
 #define XCAN_CAN_FDCAN_LIMITS_H
 
-/* 位时序基准时钟暂定 48 MHz（PLLQ），M3 选定 FDCAN 内核时钟后最终确定。 */
+/* PLLQ，经 FDCAN_CKDIV /1。 */
 #define CAN_FDCAN_CLOCK_HZ 48000000U
 
 /*
