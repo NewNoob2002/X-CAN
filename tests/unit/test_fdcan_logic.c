@@ -99,9 +99,9 @@ void test_nominal_timing_rejects_impossible_fields_rates_and_modes(void)
     uint32_t tdco = UINT32_MAX;
     TEST_ASSERT_TRUE(fdcan_validate_config(&config, &tdco));
     TEST_ASSERT_EQUAL_UINT32(0U, tdco);
-    config.nominal.brp = 24U;
+    config.nominal.brp = 150U; /* 20 kbit/s */
     TEST_ASSERT_TRUE(fdcan_validate_config(&config, &tdco));
-    config.nominal.brp = 25U;
+    config.nominal.brp = 151U;
     TEST_ASSERT_FALSE(fdcan_validate_config(&config, &tdco));
     config.nominal.brp = 2U;
     TEST_ASSERT_FALSE(fdcan_validate_config(&config, &tdco));
@@ -127,7 +127,7 @@ void test_data_timing_compensates_only_above_one_megabit(void)
     config.modes = CAN_MODE_FD;
     uint32_t tdco = UINT32_MAX;
 
-    config.data = config.nominal;
+    config.data = (can_timing_t){ .prop_seg = 15U, .phase_seg1 = 16U, .phase_seg2 = 16U, .sjw = 1U, .brp = 1U };
     TEST_ASSERT_TRUE(fdcan_validate_config(&config, &tdco));
     TEST_ASSERT_EQUAL_UINT32(0U, tdco);
 

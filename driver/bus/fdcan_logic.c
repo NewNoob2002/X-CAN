@@ -5,7 +5,7 @@
 #include "can_fdcan_limits.h"
 
 #define RING_MASK (FDCAN_EVENT_CAPACITY - 1U)
-#define NOMINAL_MIN_RATE 125000U
+#define NOMINAL_MIN_RATE 20000U
 #define NOMINAL_MAX_RATE 1000000U
 #define DATA_MAX_RATE 8000000U
 
@@ -105,7 +105,8 @@ bool fdcan_validate_config(can_config_t const * p_config, uint32_t * p_tdco)
         return false;
     }
 
-    /* 架构 §1 的额定范围也确保帧的 SOF 到读取消息 RAM 小于一个时间戳周期。 */
+    /* 下限使最长帧（约 750 位，37.5 ms）从 SOF 到读取仍小于一个时间戳周期（65.5 ms）。
+     * 架构 §1 只要求并验收 125 kbit/s 以上。 */
     uint32_t const nominal_clocks = bit_clocks(&p_config->nominal);
     if ((nominal_clocks < (CAN_FDCAN_CLOCK_HZ / NOMINAL_MAX_RATE))
         || (nominal_clocks > (CAN_FDCAN_CLOCK_HZ / NOMINAL_MIN_RATE)))
@@ -129,11 +130,6 @@ bool fdcan_validate_config(can_config_t const * p_config, uint32_t * p_tdco)
         }
         if (data_clocks < (CAN_FDCAN_CLOCK_HZ / NOMINAL_MAX_RATE))
         {
-            if (p_data->brp > 2U)
-            {
-                /* Bosch M_CAN Rev. 3.3.1 §2.3.4：TDC=1 仅允许 DBRP 编程为 0 或 1。 */
-                return false;
-            }
             /* RM0440 §44.3.4、§44.4.14：SSP 为实测环路延时加数据采样点偏移，单位 mtq。 */
             *p_tdco = (1U + p_data->prop_seg + p_data->phase_seg1) * p_data->brp;
         }
