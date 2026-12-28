@@ -1,5 +1,7 @@
+#include "app_health.h"
 #include "board_clock.h"
 #include "board_io.h"
+#include "boot_handoff_if.h"
 #include "can_if.h"
 #include "can_task.h"
 #include "can_timestamp.h"
@@ -10,6 +12,7 @@
 #include "platform_clock.h"
 #include "startup.h"
 #include "uart_log.h"
+#include "watchdog_if.h"
 
 #define SYSTEM_PERIOD_MS 10U
 #define TERM_STABLE_SAMPLES 3U
@@ -23,7 +26,7 @@ _Static_assert(LOG_LINE_SIZE >= sizeof("uptime_ms=4294967295 dropped=4294967295 
                                       " fdcan_error_events_lost=4294967295 rx_dropped=4294967295\r\n"),
                "Log buffer must fit the longest status line");
 
-_Static_assert(LOG_LINE_SIZE >= sizeof("boot reset=0x00000000 sysclk_hz=0000000000 source=HSE_PLL_144 dev_id=0x000 optr=0x00000000\r\n"),
+_Static_assert(LOG_LINE_SIZE >= sizeof("boot reset=0x00000000 sysclk_hz=0000000000 source=HSE_PLL_144 dev_id=0x000 optr=0x00000000 starts=4294967295\r\n"),
                "Log buffer must fit the boot line");
 _Static_assert(LOG_LINE_SIZE >= sizeof("usb_ready=1 changes=4294967295\r\n"),
                "Log buffer must fit the USB line");
@@ -88,6 +91,9 @@ static void log_boot(char * p_line)
     p_end = append_number(p_end, reset_info.device_id, 16U, 3U);
     p_end = append_text(p_end, " optr=0x");
     p_end = append_number(p_end, reset_info.option_bytes, 16U, 8U);
+    /* Boot 会先清除复位标志，因此另外记录未确认健康的启动次数，含本次。 */
+    p_end = append_text(p_end, " starts=");
+    p_end = append_number(p_end, boot_handoff_failures(), 10U, 1U);
     p_end = append_text(p_end, "\r\n");
     (void)uart_log_write(p_line, (uint32_t)(p_end - p_line));
 }
@@ -158,6 +164,7 @@ static void system_task(void * p_argument)
     static char line[LOG_LINE_SIZE];
     debounce_t termination;
     led_policy_t leds;
+    app_health_t app_health;
     bool const clock_fault = board_clock_source() == HSI_16;
     led_policy_input_t health = { .clock_fault = clock_fault };
     uint32_t usb_changes = 0U;
@@ -168,6 +175,7 @@ static void system_task(void * p_argument)
 
     (void)debounce_init(&termination, board_termination_closed(), TERM_STABLE_SAMPLES);
     led_policy_init(&leds, release_ms);
+    app_health_init(&app_health);
     led_policy_update(&leds, release_ms, &health);
     log_boot(line);
     for (;;)
@@ -188,6 +196,26 @@ static void system_task(void * p_argument)
         if (can_failed && !can_failure_logged)
         {
             can_failure_logged = uart_log_write("can_init_failed\r\n", sizeof("can_init_failed\r\n") - 1U);
+        }
+
+        app_health_action_t const action = app_health_update(&app_health, &(app_health_input_t){
+            .now_ms = now_ms,
+            .can_heartbeat = can_task_heartbeat(),
+            .clock_fault = clock_fault,
+            .usb_init_ok = usb.init_ok,
+            .usb_init_failed = usb.init_failed,
+            .can_init_failed = can_failed,
+        });
+        if (action.feed_watchdog)
+        {
+            watchdog_feed();
+        }
+        if (action.confirm_health)
+        {
+            /* 与 can_task 的 ENTER_BOOT 交接互斥，防止并发改写备份寄存器。 */
+            osal_critical_enter();
+            boot_handoff_set_failures(0U);
+            osal_critical_exit();
         }
 
         can_status_t can;
@@ -224,6 +252,7 @@ int main(void)
     reset_info = platform_read_reset_info();
     board_clock_init();
     board_io_init();
+    boot_handoff_init();
     uart_log_init(platform_clock_hz());
     can_timestamp_init(platform_clock_hz());
     /* 时钟降级时 USB 保持关闭，其余功能照常运行。 */

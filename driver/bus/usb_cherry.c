@@ -8,6 +8,7 @@
  */
 #include "usb_cherry.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -15,13 +16,10 @@
 #include "stm32g431xx.h"
 #include "usbd_core.h"
 
-#include "usb_descriptors.h"
+#include "usb_desc_profile.h"
 #include "usb_setup_filter.h"
 
 #define BUS_ID 0U
-
-#define EP_OUT_INDEX (USB_DESC_EP_OUT & 0x7FU)
-#define EP_IN_INDEX  (USB_DESC_EP_IN & 0x7FU)
 
 #define HALT_IN  1U
 #define HALT_OUT 2U
@@ -47,6 +45,13 @@ static _Alignas(4) uint8_t s_tx_buffer[USB_BULK_TRANSFER_MAX];
 
 /* EP0 OUT 数据阶段尚可接收的字节数。 */
 static uint32_t s_ep0_out_remaining;
+/* 等待 EP0 空闲的上限。144 MHz 下不少于 20 ms，只在主机中途放弃传输时用尽。 */
+#define QUIESCE_POLLS 150000U
+/* 最近一次已接受的 OUT 厂商请求是否仍在等待 EP0 IN 状态阶段（ZLP）被主机确认。 */
+static atomic_bool s_ep0_in_status_pending;
+/* 当前控制传输尚未走完状态阶段。 */
+static atomic_bool s_ep0_active;
+static bool s_ep0_host_to_device;
 
 int __real_usbd_ep_set_stall(uint8_t busid, uint8_t const ep);
 void __real_usbd_event_ep0_setup_complete_handler(uint8_t busid, uint8_t * p_setup);
@@ -107,6 +112,12 @@ static void ep_modify(uint32_t index, uint16_t stat_mask, uint16_t status, uint1
 /** @brief 作废两个批量端点上的传输，丢弃待处理的完成标志。 */
 static void abort_transfers(void)
 {
+    usb_desc_profile_t const * const p_profile = usb_desc_profile();
+    if (!p_profile->has_bulk_endpoints)
+    {
+        return;
+    }
+
     /* 仅挂起时保持 NAK 与数据翻转位；取消配置后端点不再应答。 */
     bool const configured = usb_device_is_configured(BUS_ID);
     uint16_t rx_status = configured ? USB_EP_RX_NAK : USB_EP_RX_DIS;
@@ -121,8 +132,8 @@ static void abort_transfers(void)
         tx_status = USB_EP_TX_STALL;
     }
 
-    ep_modify(EP_OUT_INDEX, USB_EPRX_STAT, rx_status, USB_EP_CTR_RX);
-    ep_modify(EP_IN_INDEX, USB_EPTX_STAT, tx_status, USB_EP_CTR_TX);
+    ep_modify((uint32_t)(p_profile->ep_out & 0x7FU), USB_EPRX_STAT, rx_status, USB_EP_CTR_RX);
+    ep_modify((uint32_t)(p_profile->ep_in & 0x7FU), USB_EPTX_STAT, tx_status, USB_EP_CTR_TX);
     s_rx_active = false;
     s_tx_active = false;
 }
@@ -130,6 +141,8 @@ static void abort_transfers(void)
 static void set_not_ready(void)
 {
     abort_transfers();
+    atomic_store(&s_ep0_in_status_pending, false);
+    atomic_store(&s_ep0_active, false);
     if (s_ready)
     {
         s_ready = false;
@@ -193,16 +206,19 @@ static void bulk_in_complete(uint8_t busid, uint8_t ep, uint32_t nbytes)
 
 int __wrap_usbd_ep_set_stall(uint8_t busid, uint8_t const ep)
 {
+    usb_desc_profile_t const * const p_profile = usb_desc_profile();
+
     if (ep == USB_CONTROL_IN_EP0)
     {
         /* 上游只 STALL IN；带 OUT 数据的请求会一直 NAK 到主机超时。 */
         (void)__real_usbd_ep_set_stall(busid, USB_CONTROL_OUT_EP0);
+        atomic_store(&s_ep0_active, false);
     }
-    else if (ep == USB_DESC_EP_IN)
+    else if (p_profile->has_bulk_endpoints && (ep == p_profile->ep_in))
     {
         s_halted |= HALT_IN;
     }
-    else if (ep == USB_DESC_EP_OUT)
+    else if (p_profile->has_bulk_endpoints && (ep == p_profile->ep_out))
     {
         s_halted |= HALT_OUT;
     }
@@ -222,18 +238,21 @@ int __wrap_usbd_ep_clear_stall(uint8_t busid, uint8_t const ep)
 {
     (void)busid;
 
-    if (ep == USB_DESC_EP_IN)
+    usb_desc_profile_t const * const p_profile = usb_desc_profile();
+    if (p_profile->has_bulk_endpoints && (ep == p_profile->ep_in))
     {
+        uint32_t const index = (uint32_t)(p_profile->ep_in & 0x7FU);
         s_halted &= (uint8_t)~HALT_IN;
-        bool const resume = s_tx_active && ((*ep_register(EP_IN_INDEX) & USB_EP_CTR_TX) == 0U);
-        ep_modify(EP_IN_INDEX, USB_EPTX_STAT, resume ? USB_EP_TX_VALID : USB_EP_TX_NAK,
+        bool const resume = s_tx_active && ((*ep_register(index) & USB_EP_CTR_TX) == 0U);
+        ep_modify(index, USB_EPTX_STAT, resume ? USB_EP_TX_VALID : USB_EP_TX_NAK,
                   USB_EP_DTOG_TX);
     }
-    else if (ep == USB_DESC_EP_OUT)
+    else if (p_profile->has_bulk_endpoints && (ep == p_profile->ep_out))
     {
+        uint32_t const index = (uint32_t)(p_profile->ep_out & 0x7FU);
         s_halted &= (uint8_t)~HALT_OUT;
-        bool const resume = s_rx_active && ((*ep_register(EP_OUT_INDEX) & USB_EP_CTR_RX) == 0U);
-        ep_modify(EP_OUT_INDEX, USB_EPRX_STAT, resume ? USB_EP_RX_VALID : USB_EP_RX_NAK,
+        bool const resume = s_rx_active && ((*ep_register(index) & USB_EP_CTR_RX) == 0U);
+        ep_modify(index, USB_EPRX_STAT, resume ? USB_EP_RX_VALID : USB_EP_RX_NAK,
                   USB_EP_DTOG_RX);
     }
     else
@@ -257,13 +276,15 @@ int __wrap_usbd_ep_is_stalled(uint8_t busid, uint8_t const ep, uint8_t * p_stall
 
 void __wrap_usbd_event_ep0_setup_complete_handler(uint8_t busid, uint8_t * p_setup)
 {
+    atomic_store(&s_ep0_active, true);
+    s_ep0_host_to_device = (p_setup[0] & 0x80U) == 0U;
     s_ep0_out_remaining = 0U;
     if (!usb_setup_allowed(p_setup))
     {
         (void)__wrap_usbd_ep_set_stall(busid, USB_CONTROL_IN_EP0);
         return;
     }
-    if ((p_setup[0] & 0x80U) == 0U)
+    if (s_ep0_host_to_device)
     {
         s_ep0_out_remaining = (uint32_t)p_setup[6] | ((uint32_t)p_setup[7] << 8);
     }
@@ -282,6 +303,11 @@ void __wrap_usbd_event_ep_out_complete_handler(uint8_t busid, uint8_t ep, uint32
             return;
         }
         s_ep0_out_remaining -= nbytes;
+        if (nbytes == 0U)
+        {
+            /* IN 请求的状态阶段。 */
+            atomic_store(&s_ep0_active, false);
+        }
     }
 
     __real_usbd_event_ep_out_complete_handler(busid, ep, nbytes);
@@ -296,6 +322,7 @@ static int vendor_request(uint8_t busid, struct usb_setup_packet * p_setup, uint
 {
     (void)busid;
 
+    usb_desc_profile_t const * const p_profile = usb_desc_profile();
     uint8_t const recipient = p_setup->bmRequestType & USB_REQUEST_RECIPIENT_MASK;
     bool const device_to_host = (p_setup->bmRequestType & USB_REQUEST_DIR_MASK) != 0U;
 
@@ -307,13 +334,13 @@ static int vendor_request(uint8_t busid, struct usb_setup_packet * p_setup, uint
             return -1;
         }
         /* 核心只读取该指针指向的内容（复制到 EP0 缓冲）。 */
-        *pp_data = (uint8_t *)(uintptr_t)usb_desc_msos();
-        *p_length = USB_DESC_MSOS_SIZE;
+        *pp_data = (uint8_t *)(uintptr_t)p_profile->p_msos;
+        *p_length = p_profile->msos_size;
         return 0;
     }
 
     if ((recipient != USB_REQUEST_RECIPIENT_INTERFACE)
-        || ((p_setup->wIndex & 0xFFU) >= USB_DESC_INTERFACE_COUNT))
+        || ((p_setup->wIndex & 0xFFU) >= p_profile->interface_count))
     {
         return -1;
     }
@@ -333,6 +360,8 @@ static int vendor_request(uint8_t busid, struct usb_setup_packet * p_setup, uint
     }
     if (!device_to_host)
     {
+        /* 返回后上游会立即在 EP0 IN 挂起 ZLP 状态阶段，待主机取走后在 ISR 清零。 */
+        atomic_store(&s_ep0_in_status_pending, true);
         *p_length = 0U;
         return 0;
     }
@@ -357,13 +386,13 @@ static int vendor_request(uint8_t busid, struct usb_setup_packet * p_setup, uint
 static uint8_t const * device_descriptor(uint8_t speed)
 {
     (void)speed;
-    return g_usb_desc_device;
+    return usb_desc_profile()->p_device;
 }
 
 static uint8_t const * config_descriptor(uint8_t speed)
 {
     (void)speed;
-    return g_usb_desc_config;
+    return usb_desc_profile()->p_config;
 }
 
 static char const * string_descriptor(uint8_t speed, uint8_t index)
@@ -414,6 +443,51 @@ void USB_LP_IRQHandler(void)
         USB->DADDR = address;
     }
     update_ready();
+    if (atomic_load(&s_ep0_in_status_pending)
+        && ((USB->EP0R & USB_EPTX_STAT) != USB_EP_TX_VALID))
+    {
+        atomic_store(&s_ep0_in_status_pending, false);
+    }
+    if (s_ep0_host_to_device && (s_ep0_out_remaining == 0U)
+        && ((USB->EP0R & USB_EPTX_STAT) != USB_EP_TX_VALID))
+    {
+        /* OUT 请求的状态阶段。 */
+        atomic_store(&s_ep0_active, false);
+    }
+}
+
+void usb_cherry_quiesce(void)
+{
+    for (uint32_t count = QUIESCE_POLLS;; --count)
+    {
+        NVIC_DisableIRQ(USB_LP_IRQn);
+        __DSB();
+        __ISB();
+        if ((count == 0U) || (!atomic_load(&s_ep0_active) && ((USB->ISTR & USB_ISTR_CTR) == 0U)))
+        {
+            return;
+        }
+        NVIC_EnableIRQ(USB_LP_IRQn);
+        __ISB();
+    }
+}
+
+void usb_cherry_resume(void)
+{
+    NVIC_EnableIRQ(USB_LP_IRQn);
+}
+
+bool usb_cherry_ep0_status_pending(void)
+{
+    return atomic_load(&s_ep0_in_status_pending);
+}
+
+void usb_cherry_disconnect(void)
+{
+    NVIC_DisableIRQ(USB_LP_IRQn);
+    /* RM0440 §45.6.6：清除内部 D+ 上拉，使主机识别 SE0 断开。 */
+    USB->BCDR &= (uint16_t)~USB_BCDR_DPPU;
+    __DSB();
 }
 
 static bool usb_clock_ready(void)
@@ -427,10 +501,7 @@ static bool usb_clock_ready(void)
 
 bool usb_init(usb_callbacks_t const * p_callbacks)
 {
-    static struct usb_bos_descriptor const bos = {
-        .string = g_usb_desc_bos,
-        .string_len = USB_DESC_BOS_SIZE,
-    };
+    static struct usb_bos_descriptor bos;
     static struct usb_descriptor const descriptor = {
         .device_descriptor_callback = device_descriptor,
         .config_descriptor_callback = config_descriptor,
@@ -439,18 +510,24 @@ bool usb_init(usb_callbacks_t const * p_callbacks)
     };
     /* 只登记一个核心接口：它仅用于接收厂商请求，多登记会使 on_control 被重试。 */
     static struct usbd_interface vendor_interface = { .vendor_handler = vendor_request };
-    static struct usbd_endpoint out_endpoint = { .ep_addr = USB_DESC_EP_OUT,
-                                                 .ep_cb = bulk_out_complete };
-    static struct usbd_endpoint in_endpoint = { .ep_addr = USB_DESC_EP_IN,
-                                                .ep_cb = bulk_in_complete };
+    static struct usbd_endpoint out_endpoint = { .ep_cb = bulk_out_complete };
+    static struct usbd_endpoint in_endpoint = { .ep_cb = bulk_in_complete };
 
-    if ((s_p_callbacks != NULL) || (p_callbacks == NULL) || (p_callbacks->on_control == NULL)
-        || (p_callbacks->on_ready == NULL) || (p_callbacks->on_bulk_received == NULL)
-        || (p_callbacks->on_bulk_sent == NULL) || !usb_clock_ready())
+    usb_desc_profile_t const * const p_profile = usb_desc_profile();
+
+    if ((p_profile == NULL) || (s_p_callbacks != NULL) || (p_callbacks == NULL)
+        || (p_callbacks->on_control == NULL) || (p_callbacks->on_ready == NULL)
+        || (p_profile->has_bulk_endpoints
+            && ((p_callbacks->on_bulk_received == NULL) || (p_callbacks->on_bulk_sent == NULL)))
+        || !usb_clock_ready())
     {
         return false;
     }
     s_p_callbacks = p_callbacks;
+    atomic_store(&s_ep0_in_status_pending, false);
+
+    bos.string = p_profile->p_bos;
+    bos.string_len = p_profile->bos_size;
 
     uint32_t const * const p_uid = (uint32_t const *)UID_BASE;
     uint32_t const uid[3] = { p_uid[0], p_uid[1], p_uid[2] };
@@ -458,8 +535,13 @@ bool usb_init(usb_callbacks_t const * p_callbacks)
 
     usbd_desc_register(BUS_ID, &descriptor);
     usbd_add_interface(BUS_ID, &vendor_interface);
-    usbd_add_endpoint(BUS_ID, &out_endpoint);
-    usbd_add_endpoint(BUS_ID, &in_endpoint);
+    if (p_profile->has_bulk_endpoints)
+    {
+        out_endpoint.ep_addr = p_profile->ep_out;
+        in_endpoint.ep_addr = p_profile->ep_in;
+        usbd_add_endpoint(BUS_ID, &out_endpoint);
+        usbd_add_endpoint(BUS_ID, &in_endpoint);
+    }
     if (usbd_initialize(BUS_ID, USB_BASE, usb_event) != 0)
     {
         return false;
@@ -470,15 +552,16 @@ bool usb_init(usb_callbacks_t const * p_callbacks)
 
 bool usb_bulk_receive(uint8_t * p_data, uint32_t capacity)
 {
-    if ((p_data == NULL) || (capacity == 0U) || (capacity > USB_BULK_TRANSFER_MAX)
-        || ((capacity % USB_DESC_BULK_MPS) != 0U))
+    usb_desc_profile_t const * const p_profile = usb_desc_profile();
+    if (!p_profile->has_bulk_endpoints || (p_data == NULL) || (capacity == 0U)
+        || (capacity > USB_BULK_TRANSFER_MAX) || ((capacity % USB_DESC_BULK_MPS) != 0U))
     {
         return false;
     }
 
     uint32_t const lock = usb_lock();
     bool const started = s_ready && !s_rx_active
-                         && (usbd_ep_start_read(BUS_ID, USB_DESC_EP_OUT, s_rx_buffer, capacity) == 0);
+                         && (usbd_ep_start_read(BUS_ID, p_profile->ep_out, s_rx_buffer, capacity) == 0);
     if (started)
     {
         s_p_rx_user = p_data;
@@ -486,7 +569,7 @@ bool usb_bulk_receive(uint8_t * p_data, uint32_t capacity)
         /* 上游启动传输会覆盖 halt，须恢复；清除 halt 时再继续。 */
         if ((s_halted & HALT_OUT) != 0U)
         {
-            ep_modify(EP_OUT_INDEX, USB_EPRX_STAT, USB_EP_RX_STALL, 0U);
+            ep_modify((uint32_t)(p_profile->ep_out & 0x7FU), USB_EPRX_STAT, USB_EP_RX_STALL, 0U);
         }
     }
     usb_unlock(lock);
@@ -495,8 +578,9 @@ bool usb_bulk_receive(uint8_t * p_data, uint32_t capacity)
 
 bool usb_bulk_send(uint8_t const * p_data, uint32_t length)
 {
-    if ((p_data == NULL) || (length == 0U) || (length > USB_BULK_TRANSFER_MAX)
-        || ((length % USB_DESC_BULK_MPS) == 0U))
+    usb_desc_profile_t const * const p_profile = usb_desc_profile();
+    if (!p_profile->has_bulk_endpoints || (p_data == NULL) || (length == 0U)
+        || (length > USB_BULK_TRANSFER_MAX) || ((length % USB_DESC_BULK_MPS) == 0U))
     {
         return false;
     }
@@ -506,14 +590,14 @@ bool usb_bulk_send(uint8_t const * p_data, uint32_t length)
     if (started)
     {
         (void)memcpy(s_tx_buffer, p_data, length);
-        started = usbd_ep_start_write(BUS_ID, USB_DESC_EP_IN, s_tx_buffer, length) == 0;
+        started = usbd_ep_start_write(BUS_ID, p_profile->ep_in, s_tx_buffer, length) == 0;
     }
     if (started)
     {
         s_tx_active = true;
         if ((s_halted & HALT_IN) != 0U)
         {
-            ep_modify(EP_IN_INDEX, USB_EPTX_STAT, USB_EP_TX_STALL, 0U);
+            ep_modify((uint32_t)(p_profile->ep_in & 0x7FU), USB_EPTX_STAT, USB_EP_TX_STALL, 0U);
         }
     }
     usb_unlock(lock);

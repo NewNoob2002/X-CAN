@@ -7,7 +7,6 @@ set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_C_FLAGS_DEBUG "-Og -g3")
 set(CMAKE_C_FLAGS_RELEASE "-Os -DNDEBUG")
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-option(XCAN_DEV_APP "Link the development App at the hardware reset address" OFF)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 set(platform_dir "${CMAKE_CURRENT_SOURCE_DIR}/platform/stm32g431")
@@ -103,12 +102,8 @@ function(xcan_image target source layout flash_kib)
     )
 endfunction()
 
-if(XCAN_DEV_APP)
-    xcan_image(xcan_app app/fw/main.c app_dev 62 --ram-kib 26)
-else()
-    xcan_image(xcan_boot app/boot/main.c boot 40)
-    xcan_image(xcan_app app/fw/main.c app 62 --ram-kib 26 --flash-reserved 512)
-endif()
+xcan_image(xcan_boot app/boot/main.c boot 40)
+xcan_image(xcan_app app/fw/main.c app 62 --ram-kib 26 --flash-reserved 512)
 target_include_directories(xcan_app PRIVATE "${platform_dir}/startup")
 target_link_libraries(xcan_app PRIVATE osal uart_log led_policy lib)
 
@@ -130,7 +125,6 @@ target_compile_options(cherryusb PRIVATE
 
 add_library(usb_cherry STATIC
     driver/bus/usb_cherry.c
-    driver/bus/usb_descriptors.c
     driver/bus/usb_setup_filter.c
 )
 target_include_directories(usb_cherry PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
@@ -145,6 +139,36 @@ target_link_options(usb_cherry INTERFACE
     "LINKER:--wrap=usbd_event_ep0_setup_complete_handler"
     "LINKER:--wrap=usbd_event_ep_out_complete_handler"
 )
+
+add_library(usb_desc_app STATIC driver/bus/usb_descriptors.c)
+target_include_directories(usb_desc_app PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(usb_desc_app PUBLIC xcan_interface)
+target_compile_options(usb_desc_app PRIVATE -Wall -Wextra -Werror)
+
+add_library(usb_desc_boot STATIC driver/bus/usb_descriptors_boot.c)
+target_include_directories(usb_desc_boot PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(usb_desc_boot PUBLIC xcan_interface)
+target_compile_options(usb_desc_boot PRIVATE -Wall -Wextra -Werror)
+
+add_library(flash STATIC driver/bus/flash.c driver/bus/flash_logic.c)
+target_include_directories(flash PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(flash PUBLIC xcan_interface PRIVATE stm32g431)
+target_compile_options(flash PRIVATE -Wall -Wextra -Werror -mgeneral-regs-only)
+
+add_library(crc STATIC driver/bus/crc.c)
+target_include_directories(crc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(crc PUBLIC xcan_interface PRIVATE stm32g431)
+target_compile_options(crc PRIVATE -Wall -Wextra -Werror)
+
+add_library(watchdog STATIC driver/bus/watchdog.c)
+target_include_directories(watchdog PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(watchdog PUBLIC xcan_interface PRIVATE stm32g431)
+target_compile_options(watchdog PRIVATE -Wall -Wextra -Werror)
+
+add_library(boot_handoff STATIC driver/bus/boot_handoff.c driver/bus/boot_handoff_logic.c)
+target_include_directories(boot_handoff PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(boot_handoff PUBLIC xcan_interface PRIVATE stm32g431)
+target_compile_options(boot_handoff PRIVATE -Wall -Wextra -Werror)
 
 add_library(gs_usb STATIC module/gs_usb/gs_usb.c)
 target_include_directories(gs_usb PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/gs_usb")
@@ -166,5 +190,61 @@ target_include_directories(can_diag PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/c
 target_link_libraries(can_diag PUBLIC xcan_interface)
 target_compile_options(can_diag PRIVATE -Wall -Wextra -Werror)
 
-target_sources(xcan_app PRIVATE app/fw/can_task.c app/fw/usb_can_link.c)
-target_link_libraries(xcan_app PRIVATE gs_usb ctrl_proto can_diag usb_cherry fdcan)
+# MCUboot 只编译镜像校验所需的源文件；vendor 源不加 -Werror。
+option(XCAN_RELEASE_KEY "Embed the release public key in Boot instead of the public development key" OFF)
+set(mcuboot_dir "${CMAKE_CURRENT_SOURCE_DIR}/middleware/mcuboot")
+add_library(mcuboot STATIC
+    "${mcuboot_dir}/boot/bootutil/src/bootutil_find_key.c"
+    "${mcuboot_dir}/boot/bootutil/src/bootutil_img_hash.c"
+    "${mcuboot_dir}/boot/bootutil/src/fault_injection_hardening.c"
+    "${mcuboot_dir}/boot/bootutil/src/image_ecdsa.c"
+    "${mcuboot_dir}/boot/bootutil/src/image_validate.c"
+    "${mcuboot_dir}/boot/bootutil/src/tlv.c"
+    "${mcuboot_dir}/ext/mbedtls-asn1/src/asn1parse.c"
+    "${mcuboot_dir}/ext/mbedtls-asn1/src/platform_util.c"
+    "${mcuboot_dir}/ext/tinycrypt/lib/source/ecc.c"
+    "${mcuboot_dir}/ext/tinycrypt/lib/source/ecc_dsa.c"
+    "${mcuboot_dir}/ext/tinycrypt/lib/source/ecc_platform_specific.c"
+    "${mcuboot_dir}/ext/tinycrypt/lib/source/sha256.c"
+    "${mcuboot_dir}/ext/tinycrypt/lib/source/utils.c"
+)
+target_include_directories(mcuboot SYSTEM PUBLIC
+    "${mcuboot_dir}/boot/bootutil/include"
+    "${mcuboot_dir}/boot/bootutil/src"
+    "${mcuboot_dir}/ext/mbedtls-asn1/include"
+    "${mcuboot_dir}/ext/tinycrypt/lib/include"
+)
+target_include_directories(mcuboot PUBLIC "${platform_dir}/config/mcuboot")
+
+add_library(image_verify STATIC
+    driver/bus/image_verify.c
+    driver/bus/image_key_$<IF:$<BOOL:${XCAN_RELEASE_KEY}>,release,dev>.c
+)
+target_link_libraries(image_verify PUBLIC xcan_interface PRIVATE mcuboot)
+# MCUboot 的 fih_ret 本身带 volatile，用作返回类型时必然触发该警告。
+target_compile_options(image_verify PRIVATE -Wall -Wextra -Werror -Wno-ignored-qualifiers)
+
+add_library(boot_policy STATIC module/boot_policy/boot_policy.c)
+target_include_directories(boot_policy PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/boot_policy")
+target_compile_options(boot_policy PRIVATE -Wall -Wextra -Werror)
+
+add_library(config_store STATIC module/config_store/config_store.c)
+target_include_directories(config_store PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/config_store")
+target_link_libraries(config_store PRIVATE xcan_interface lib)
+target_compile_options(config_store PRIVATE -Wall -Wextra -Werror)
+
+add_library(fw_update STATIC module/fw_update/fw_update.c)
+target_include_directories(fw_update PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/fw_update")
+target_link_libraries(fw_update PUBLIC xcan_interface PRIVATE lib)
+target_compile_options(fw_update PRIVATE -Wall -Wextra -Werror)
+
+target_sources(xcan_app PRIVATE app/fw/app_health.c app/fw/can_task.c app/fw/usb_can_link.c)
+target_link_libraries(xcan_app PRIVATE gs_usb ctrl_proto can_diag usb_cherry usb_desc_app
+    fdcan watchdog boot_handoff
+)
+
+target_sources(xcan_boot PRIVATE "${platform_dir}/startup/launch.c")
+target_include_directories(xcan_boot PRIVATE "${platform_dir}/startup")
+target_link_libraries(xcan_boot PRIVATE stm32g431 usb_cherry usb_desc_boot watchdog boot_handoff
+    image_verify boot_policy config_store fw_update flash crc
+)

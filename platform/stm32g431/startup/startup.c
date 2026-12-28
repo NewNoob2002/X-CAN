@@ -24,6 +24,7 @@ platform_reset_info_t platform_read_reset_info(void)
     uint32_t const * const p_uid = (uint32_t const *)UID_BASE;
     return (platform_reset_info_t){
         .reset_flags = csr & RESET_FLAGS,
+        .power_on = (csr & RCC_CSR_BORRSTF) != 0U,
         .device_id = DBGMCU->IDCODE & DBGMCU_IDCODE_DEV_ID,
         .option_bytes = FLASH->OPTR,
         .unique_id = {p_uid[0], p_uid[1], p_uid[2]},
@@ -53,4 +54,11 @@ _Noreturn void platform_reset(void)
 
     (void)main();
     platform_halt();
+}
+
+_Noreturn void platform_system_reset(void)
+{
+    /* 先屏蔽可屏蔽中断，避免复位请求发出前再次响应外设中断。 */
+    __disable_irq();
+    NVIC_SystemReset();
 }

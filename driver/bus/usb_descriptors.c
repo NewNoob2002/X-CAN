@@ -128,6 +128,24 @@ uint8_t const * usb_desc_msos(void)
     return (uint8_t const *)&s_msos;
 }
 
+usb_desc_profile_t const * usb_desc_profile(void)
+{
+    static usb_desc_profile_t const profile = {
+        .p_device = g_usb_desc_device,
+        .p_config = g_usb_desc_config,
+        .p_bos = g_usb_desc_bos,
+        .bos_size = USB_DESC_BOS_SIZE,
+        .p_msos = (uint8_t const *)&s_msos,
+        .msos_size = USB_DESC_MSOS_SIZE,
+        .interface_count = USB_DESC_INTERFACE_COUNT,
+        .has_bulk_endpoints = true,
+        .ep_in = USB_DESC_EP_IN,
+        .ep_out = USB_DESC_EP_OUT,
+    };
+
+    return &profile;
+}
+
 void usb_desc_set_serial(uint32_t const uid[3])
 {
     static char const digits[] = "0123456789ABCDEF";

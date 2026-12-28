@@ -10,8 +10,8 @@ import tempfile
 
 FLASH_START = 0x08000000
 FLASH_SIZE = 128 * 1024
-# 页 63 保存产品数据，烧录范围在该页之前结束。
-PROGRAM_END = 0x0801F800
+# 最后两页保存产品配置，烧录范围在其之前结束。
+PROGRAM_END = 0x0801F000
 COMMANDER_TIMEOUT_S = 120
 LOAD_SEGMENT = re.compile(r"^\s*LOAD\b[^\n]*\bpaddr\s+(0x[\da-f]+)[^\n]*\n"
                           r"[ \t]+filesz\s+(0x[\da-f]+)\b", re.MULTILINE | re.IGNORECASE)

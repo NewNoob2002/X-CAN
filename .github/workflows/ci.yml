@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preset: [Debug, Release, DevApp]
+        preset: [Debug, Release]
     steps:
       - uses: actions/checkout@v7
         with:

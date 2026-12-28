@@ -1,6 +1,7 @@
 #include "usb_setup_filter.h"
 
-#include "usb_descriptors.h"
+#include <stddef.h>
+
 #include "usb_if.h"
 
 #define TYPE_MASK           0x60U
@@ -16,9 +17,11 @@
 #define REQ_SET_FEATURE     3U
 #define REQ_GET_INTERFACE   10U
 
-static bool endpoint_request_allowed(uint8_t request, uint16_t value, uint16_t endpoint)
+static bool endpoint_request_allowed(uint8_t request, uint16_t value, uint16_t endpoint,
+                                     usb_desc_profile_t const * p_profile)
 {
-    bool const bulk = (endpoint == USB_DESC_EP_IN) || (endpoint == USB_DESC_EP_OUT);
+    bool const bulk = p_profile->has_bulk_endpoints
+                   && ((endpoint == p_profile->ep_in) || (endpoint == p_profile->ep_out));
 
     if (request == REQ_GET_STATUS)
     {
@@ -29,8 +32,14 @@ static bool endpoint_request_allowed(uint8_t request, uint16_t value, uint16_t e
            && bulk;
 }
 
-bool usb_setup_allowed(uint8_t const p_setup[8])
+bool usb_setup_allowed_for_profile(uint8_t const p_setup[8],
+                                   usb_desc_profile_t const * p_profile)
 {
+    if ((p_setup == NULL) || (p_profile == NULL))
+    {
+        return false;
+    }
+
     uint8_t const type = p_setup[0] & TYPE_MASK;
     uint8_t const recipient = p_setup[0] & RECIPIENT_MASK;
     uint8_t const request = p_setup[1];
@@ -63,13 +72,18 @@ bool usb_setup_allowed(uint8_t const p_setup[8])
              * 会禁用本接口的批量端点。只有默认备用设置时允许 STALL 该请求。
              */
             return ((request == REQ_GET_STATUS) || (request == REQ_GET_INTERFACE))
-                   && (index < USB_DESC_INTERFACE_COUNT);
+                   && (index < p_profile->interface_count);
 
         case RECIPIENT_ENDPOINT:
             /* 上游用 wIndex 直接索引端点寄存器和状态数组。 */
-            return endpoint_request_allowed(request, value, index);
+            return endpoint_request_allowed(request, value, index, p_profile);
 
         default:
             return false;
     }
+}
+
+bool usb_setup_allowed(uint8_t const p_setup[8])
+{
+    return usb_setup_allowed_for_profile(p_setup, usb_desc_profile());
 }

@@ -47,7 +47,7 @@ typedef struct
 
 /**
  * @brief 启动 USB 设备并接通上拉。仅调用一次，要求 48 MHz 时钟已由 HSE 锁定。
- * @param p_callbacks 回调表，须始终有效，所有成员均不得为 NULL。
+ * @param p_callbacks 回调表，须始终有效。成员均不得为 NULL，没有批量端点的 Boot 可省略两个批量回调。
  * @return 参数无效或硬件启动失败时返回 false，此时上拉保持断开。
  */
 bool usb_init(usb_callbacks_t const * p_callbacks);

@@ -7,21 +7,19 @@ cmake --preset Debug
 cmake --build --preset Debug
 cmake --preset Release
 cmake --build --preset Release
-cmake --preset DevApp
-cmake --build --preset DevApp
 ```
 
-Debug、Release 生成 Boot 和 App。DevApp 使用与 Debug 相同的 App 功能和调试配置，仅生成向量表位于 `0x08000000` 的独立 App，会占用 Boot 区。各预设在 `build/<预设>` 下生成 ELF、map 和 `compile_commands.json`。构建自动检查目录分层和镜像大小预算。
+Debug、Release 都生成 Boot 和 App。App 须签名后由 Boot 启动，不能单独运行。Boot 默认内置公开的开发公钥，**不得出货**；发布构建加 `-DXCAN_RELEASE_KEY=ON`。各预设在 `build/<预设>` 下生成 ELF、map 和 `compile_commands.json`。构建自动检查目录分层和镜像大小预算。
 
 将 SEGGER `JLinkExe` 加入 `PATH` 后，可通过 SWD 备份 128 KiB Flash 或烧录指定 ELF。
 
 ```sh
 python3 tools/jlink.py backup flash-backup.bin
-python3 tools/jlink.py flash build/DevApp/xcan_app.elf --dry-run
-python3 tools/jlink.py flash build/DevApp/xcan_app.elf
+python3 tools/jlink.py flash build/Release/xcan_boot.elf --dry-run
+python3 tools/jlink.py flash build/Release/xcan_boot.elf
 ```
 
-多探针时用 `--serial` 指定探针序列号。备份要求新文件名。烧录前如需备份，单独执行 `backup`。脚本只允许写入 `0x08000000` 至 `0x0801F7FF`，逐字节比对读回结果后复位并运行。
+多探针时用 `--serial` 指定探针序列号。备份要求新文件名。烧录前如需备份，单独执行 `backup`。脚本只允许写入 `0x08000000` 至 `0x0801EFFF`，不会改动配置区，逐字节比对读回结果后复位并运行。
 
 App 调试日志从 PA9（USART1 TX，接串口适配器 RX，共地）输出，串口设置为 `115200 8N1`。每秒状态行的 `stack_free_words`、`can_stack_free_words` 是两个任务自启动以来的最小剩余栈字数，`usb_ready` 表示 USB 已配置且未挂起。`can_state` 使用控制接口的状态编号，`fdcan_irq_max_cycles`、`fdcan_error_events_lost`、`rx_dropped` 分别记录最近一次 CAN 启动以来的 IRQ 最大周期数、软件环丢弃的错误事件数和接收丢帧数。
 
@@ -29,7 +27,7 @@ App 调试日志从 PA9（USART1 TX，接串口适配器 RX，共地）输出，
 
 设备 ID `1209:0001` 是 pid.codes 的测试 ID，**仅限内部测试，不得随产品发布**。
 
-接口 0 兼容 gs_usb，接口 1 提供设备状态和 `GET_CAN_DIAG`。三个构建预设均使用 STM32G431 FDCAN。 [控制接口协议](docs/protocol/control.md)
+接口 0 兼容 gs_usb，接口 1 提供设备状态和 `GET_CAN_DIAG`。两个构建预设均使用 STM32G431 FDCAN。 [控制接口协议](docs/protocol/control.md)
 
 Linux 需手动绑定驱动：
 
@@ -39,6 +37,32 @@ echo 1209 0001 | sudo tee /sys/bus/usb/drivers/gs_usb/new_id
 ```
 
 Windows 按 MS OS 2.0 描述符自动使用 WinUSB（未实测）。
+
+## 升级固件
+
+从 Debug 或 Release 构建的 App ELF 导出 BIN，再用 `uv` 运行升级工具。
+
+```sh
+arm-none-eabi-objcopy -O binary build/Release/xcan_app.elf xcan_app.bin
+uv run tools/xcan_fw.py sign xcan_app.bin -o xcan_app.signed.bin
+uv run tools/xcan_fw.py info
+uv run tools/xcan_fw.py flash xcan_app.signed.bin
+```
+
+默认使用仓库内的开发密钥和 `app/fw/version.h` 中的版本，可用 `--version` 覆盖签名镜像头版本。开发密钥签出的镜像不得出货。发布私钥须保存在仓库外，签名时只能通过 `--key` 指定其路径，Boot 须内置配套公钥。
+
+`flash` 会切换到 Boot、写入并校验镜像，再启动 App 并显示版本。用 `--no-reboot` 留在 Boot。多台设备同时连接时，用 `--serial-number` 指定工具列出的芯片 UID 序列号。Linux 权限不足时，可将 `tools/60-xcan.rules` 安装到 `/etc/udev/rules.d/`，重新加载规则后重新插入设备。
+
+在 App 中先运行 `boot` 进入 Boot，再读取或写入配置。`config set` 保留未指定的字段，并回读确认写入结果。
+
+```sh
+uv run tools/xcan_fw.py boot
+uv run tools/xcan_fw.py config show
+uv run tools/xcan_fw.py config set --hw-revision 1 --serial XCAN-001 --label bench
+uv run tools/xcan_fw.py reboot
+```
+
+若升级中断，重新连接 USB 后直接执行 `flash`，工具会从擦除 App 分区开始重新升级。若设备无法枚举为 App 或 Boot，可使用上文的 SWD 方法恢复 Boot，再通过 USB 升级。
 
 ## CAN 使用
 

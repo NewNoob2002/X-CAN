@@ -21,11 +21,11 @@
 #define CTRL_PROTO_STATUS_LEN          20U
 #define CTRL_PROTO_CAN_DIAG_LEN        64U
 
-/* 能力位图定义：本版本支持 GET_CAN_DIAG，未实现扩展位输出时过滤清零。 */
+/* 能力位图定义：本版本支持 ENTER_BOOT 与 GET_CAN_DIAG，未实现扩展位输出时过滤清零。 */
 #define CTRL_PROTO_CAP_ENTER_BOOT      (1U << 0)
 #define CTRL_PROTO_CAP_INJECT          (1U << 1)
 #define CTRL_PROTO_CAP_CAN_DIAG        (1U << 2)
-#define CTRL_PROTO_CAP_SUPPORTED_MASK  CTRL_PROTO_CAP_CAN_DIAG
+#define CTRL_PROTO_CAP_SUPPORTED_MASK  (CTRL_PROTO_CAP_ENTER_BOOT | CTRL_PROTO_CAP_CAN_DIAG)
 
 /* GET_STATUS 中 can_state 的线协议枚举值。 */
 #define CTRL_PROTO_CAN_STATE_ERROR_ACTIVE   0U
@@ -90,7 +90,8 @@ typedef struct
  *
  * 在 USB 中断上下文执行，无内部状态且不依赖其他模块。
  * wValue 必须为 0；IN 请求的 wLength 小于载荷长度时按 USB 惯例返回截断前缀。
- * 保留编号（0x10 ENTER_BOOT 及 0x20 起的注入请求）本版本一律返回 false（STALL）。
+ * ENTER_BOOT（0x10）仅接受 OUT、wValue=0、wLength=0，由调用方在返回 true 后登记切入 Boot；
+ * 0x20 起的注入请求本版本一律返回 false（STALL）。
  *
  * @param p_request USB 厂商控制请求头。
  * @param[out] p_data IN 请求输出缓冲；当最终返回长度为 0 时不访问。
