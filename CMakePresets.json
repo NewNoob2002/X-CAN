@@ -12,16 +12,10 @@
       "name": "Release",
       "inherits": "Debug",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
-    },
-    {
-      "name": "DevApp",
-      "inherits": "Debug",
-      "cacheVariables": { "XCAN_DEV_APP": "ON" }
     }
   ],
   "buildPresets": [
     { "name": "Debug", "configurePreset": "Debug" },
-    { "name": "Release", "configurePreset": "Release" },
-    { "name": "DevApp", "configurePreset": "DevApp" }
+    { "name": "Release", "configurePreset": "Release" }
   ]
 }

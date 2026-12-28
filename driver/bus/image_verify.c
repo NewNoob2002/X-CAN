@@ -8,7 +8,6 @@
 #include <stddef.h>
 
 /* 与 linker/app.ld 预留的镜像头长度一致。 */
-#define APP_HEADER_SIZE 0x200U
 #define VECTOR_HEAD_WORDS 2U
 #define VECTOR_TABLE_SIZE 0x1D8U
 #define RAM_START         0x20000000U

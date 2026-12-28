@@ -5,4 +5,7 @@ MEMORY
     RAM (rwx)  : ORIGIN = 0x20000000, LENGTH = 32K
 }
 
+/* MSP 只供复位代码及异常处理使用，RTOS 任务另有独立的栈。 */
+stack_size = 1K;
+
 INCLUDE image.ld

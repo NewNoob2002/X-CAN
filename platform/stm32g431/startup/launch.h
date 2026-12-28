@@ -13,4 +13,10 @@
  */
 _Noreturn void platform_launch(uint32_t vector_table);
 
+/**
+ * @brief 忙等指定时间。占用 SysTick，仅供没有调度器的 Boot 使用。
+ * @param duration_ms 毫秒数。
+ */
+void platform_delay_ms(uint32_t duration_ms);
+
 #endif

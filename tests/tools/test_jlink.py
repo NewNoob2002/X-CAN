@@ -51,11 +51,11 @@ def elf_listing(address, size, segment_address=None, segment_size=None):
 class ImageRangeTests(unittest.TestCase):
     def test_accepts_flash_lma_with_ram_vma_including_last_allowed_byte(self):
         self.assertEqual(jlink.image_range(elf_listing(0x08000000, 8)), (0x08000000, 8))
-        self.assertEqual(jlink.image_range(elf_listing(0x0801F7F8, 8)), (0x0801F7F8, 8))
+        self.assertEqual(jlink.image_range(elf_listing(0x0801EFF8, 8)), (0x0801EFF8, 8))
 
     def test_rejects_out_of_range_sections_and_segments(self):
-        for args in ((0x07FFFFFC, 8), (0x0801F7F8, 9), (0x0801F800, 8), (0x1FFF7800, 8),
-                     (0x0801F800, 8, 0x08000000, 8), (0x08000000, 8, 0x0801F800, 8)):
+        for args in ((0x07FFFFFC, 8), (0x0801EFF8, 9), (0x0801F000, 8), (0x1FFF7800, 8),
+                     (0x0801F000, 8, 0x08000000, 8), (0x08000000, 8, 0x0801F000, 8)):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, "outside programmable Flash"):
                 jlink.image_range(elf_listing(*args))
 

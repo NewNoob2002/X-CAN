@@ -12,10 +12,11 @@ typedef struct
     bool     termination_on;
 } can_task_health_t;
 
-/** 供日志使用的 USB 状态。 */
+/** 供日志与健康检查使用的 USB 状态。 */
 typedef struct
 {
     bool     ready;
+    bool     init_ok;
     bool     init_failed;
     uint32_t changes; /* 可用状态变化次数 */
 } can_task_usb_state_t;
@@ -38,5 +39,8 @@ bool can_task_init_failed(void);
 
 /** @brief system 任务读取并清除 CAN 活动。 @param p_rx RX 活动。 @param p_tx TX 活动。 */
 void can_task_take_activity(bool * p_rx, bool * p_tx);
+
+/** @brief 读取 CAN 任务主循环进展计数（自然回绕），供 system 任务判活。 */
+uint32_t can_task_heartbeat(void);
 
 #endif

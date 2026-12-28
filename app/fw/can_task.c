@@ -6,14 +6,22 @@
 #include <stdatomic.h>
 #include <string.h>
 
+#include "boot_handoff_if.h"
 #include "can_if.h"
 #include "ctrl_proto.h"
 #include "fdcan.h"
 #include "gs_usb.h"
 #include "osal_if.h"
+#include "startup.h"
 #include "usb_can_link.h"
+#include "usb_cherry.h"
 #include "usb_if.h"
 #include "version.h"
+
+/* ENTER_BOOT：等 EP0 IN 状态阶段结束（带上限）、短暂稳态与 SE0 脱离，总计远低于 500 ms。 */
+#define ENTER_BOOT_STATUS_TIMEOUT_MS 200U
+#define ENTER_BOOT_SETTLE_MS         10U
+#define ENTER_BOOT_DETACH_MS         20U
 
 static gs_usb_t s_gs;
 static usb_can_link_t s_link;
@@ -27,9 +35,12 @@ static atomic_bool s_termination_on;
 
 /* USB 中断与本任务写、system 任务读。 */
 static atomic_bool s_usb_ready;
+static atomic_bool s_usb_init_ok;
 static atomic_bool s_usb_init_failed;
 static atomic_bool s_can_init_failed;
+static atomic_bool s_enter_boot_requested;
 static _Atomic uint32_t s_usb_changes;
+static _Atomic uint32_t s_heartbeat;
 
 _Static_assert(CTRL_PROTO_CAN_STATE_ERROR_ACTIVE == (uint32_t)CAN_STATE_ERROR_ACTIVE, "state");
 _Static_assert(CTRL_PROTO_CAN_STATE_ERROR_WARNING == (uint32_t)CAN_STATE_ERROR_WARNING, "state");
@@ -100,6 +111,17 @@ static bool on_control(usb_control_request_t const * p_request, uint8_t * p_data
         return accepted;
     }
 
+    if (p_request->request == CTRL_PROTO_REQ_ENTER_BOOT)
+    {
+        bool const accepted = ctrl_proto_on_control(p_request, p_data, p_length, &s_info, NULL, NULL);
+        if (accepted)
+        {
+            /* 中断中只登记请求，交由 CAN 所有者任务在 USB 状态阶段完成后有序停机复位。 */
+            atomic_store(&s_enter_boot_requested, true);
+            osal_notify_from_isr(OSAL_TASK_CAN);
+        }
+        return accepted;
+    }
     if (p_request->request == CTRL_PROTO_REQ_GET_CAN_DIAG)
     {
         ctrl_proto_can_diag_t diag;
@@ -141,6 +163,42 @@ static void on_can_event(void)
     osal_notify_from_isr(OSAL_TASK_CAN);
 }
 
+/** @brief 阻塞等待指定毫秒数，忽略期间到达的异步通知提前唤醒。 */
+static void wait_ms(uint32_t duration_ms)
+{
+    uint32_t const start_ms = osal_uptime_ms();
+    for (;;)
+    {
+        uint32_t const elapsed = osal_uptime_ms() - start_ms;
+        if (elapsed >= duration_ms)
+        {
+            return;
+        }
+        osal_notify_wait(duration_ms - elapsed);
+    }
+}
+
+/** @brief 响应 ENTER_BOOT：先等 USB 状态阶段完成，再停 CAN/待机，登记后系统复位。 */
+static _Noreturn void enter_boot_and_reset(void)
+{
+    uint32_t const start_ms = osal_uptime_ms();
+    while (usb_cherry_ep0_status_pending()
+           && ((uint32_t)(osal_uptime_ms() - start_ms) < ENTER_BOOT_STATUS_TIMEOUT_MS))
+    {
+        osal_notify_wait(1U);
+    }
+    wait_ms(ENTER_BOOT_SETTLE_MS);
+
+    can_stop();
+    usb_cherry_disconnect();
+    wait_ms(ENTER_BOOT_DETACH_MS);
+
+    /* 临界区内登记交接，避免与 system 任务的 boot_handoff_set_failures(0) 竞态。 */
+    osal_critical_enter();
+    boot_handoff_request_boot();
+    platform_system_reset();
+}
+
 static void can_task(void * p_argument)
 {
     static usb_callbacks_t const callbacks = {
@@ -157,13 +215,25 @@ static void can_task(void * p_argument)
     {
         atomic_store(&s_can_init_failed, true);
     }
-    if (s_usb_enabled && !usb_init(&callbacks))
+    if (s_usb_enabled)
     {
-        atomic_store(&s_usb_init_failed, true);
+        if (usb_init(&callbacks))
+        {
+            atomic_store(&s_usb_init_ok, true);
+        }
+        else
+        {
+            atomic_store(&s_usb_init_failed, true);
+        }
     }
 
     for (;;)
     {
+        (void)atomic_fetch_add(&s_heartbeat, 1U);
+        if (atomic_load(&s_enter_boot_requested))
+        {
+            enter_boot_and_reset();
+        }
         fdcan_service_bus_off();
         osal_notify_wait(usb_can_link_step(&s_link));
     }
@@ -176,7 +246,7 @@ void can_task_create(uint32_t const p_unique_id[3], bool usb_enabled)
         .fw_minor = XCAN_FW_VERSION_MINOR,
         .fw_patch = XCAN_FW_VERSION_PATCH,
         .hw_revision = XCAN_HW_REVISION,
-        .capabilities = CTRL_PROTO_CAP_CAN_DIAG,
+        .capabilities = CTRL_PROTO_CAP_ENTER_BOOT | CTRL_PROTO_CAP_CAN_DIAG,
     };
     _Static_assert(sizeof(s_info.device_id) == 3U * sizeof(uint32_t), "device id length");
     (void)memcpy(s_info.device_id, p_unique_id, sizeof(s_info.device_id));
@@ -198,6 +268,7 @@ void can_task_usb_state(can_task_usb_state_t * p_state)
 {
     p_state->changes = atomic_load(&s_usb_changes);
     p_state->ready = atomic_load(&s_usb_ready);
+    p_state->init_ok = atomic_load(&s_usb_init_ok);
     p_state->init_failed = atomic_load(&s_usb_init_failed);
 }
 
@@ -209,4 +280,9 @@ bool can_task_init_failed(void)
 void can_task_take_activity(bool * p_rx, bool * p_tx)
 {
     usb_can_link_take_activity(&s_link, p_rx, p_tx);
+}
+
+uint32_t can_task_heartbeat(void)
+{
+    return atomic_load(&s_heartbeat);
 }

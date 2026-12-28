@@ -7,21 +7,19 @@ cmake --preset Debug
 cmake --build --preset Debug
 cmake --preset Release
 cmake --build --preset Release
-cmake --preset DevApp
-cmake --build --preset DevApp
 ```
 
-Debug、Release 生成 Boot 和 App。DevApp 使用与 Debug 相同的 App 功能和调试配置，仅生成向量表位于 `0x08000000` 的独立 App，会占用 Boot 区。各预设在 `build/<预设>` 下生成 ELF、map 和 `compile_commands.json`。构建自动检查目录分层和镜像大小预算。
+Debug、Release 都生成 Boot 和 App。App 须签名后由 Boot 启动，不能单独运行。Boot 默认内置公开的开发公钥，**不得出货**；发布构建加 `-DXCAN_RELEASE_KEY=ON`。各预设在 `build/<预设>` 下生成 ELF、map 和 `compile_commands.json`。构建自动检查目录分层和镜像大小预算。
 
 将 SEGGER `JLinkExe` 加入 `PATH` 后，可通过 SWD 备份 128 KiB Flash 或烧录指定 ELF。
 
 ```sh
 python3 tools/jlink.py backup flash-backup.bin
-python3 tools/jlink.py flash build/DevApp/xcan_app.elf --dry-run
-python3 tools/jlink.py flash build/DevApp/xcan_app.elf
+python3 tools/jlink.py flash build/Release/xcan_boot.elf --dry-run
+python3 tools/jlink.py flash build/Release/xcan_boot.elf
 ```
 
-多探针时用 `--serial` 指定探针序列号。备份要求新文件名。烧录前如需备份，单独执行 `backup`。脚本只允许写入 `0x08000000` 至 `0x0801F7FF`，逐字节比对读回结果后复位并运行。
+多探针时用 `--serial` 指定探针序列号。备份要求新文件名。烧录前如需备份，单独执行 `backup`。脚本只允许写入 `0x08000000` 至 `0x0801EFFF`，不会改动配置区，逐字节比对读回结果后复位并运行。
 
 App 调试日志从 PA9（USART1 TX，接串口适配器 RX，共地）输出，串口设置为 `115200 8N1`。每秒状态行的 `stack_free_words`、`can_stack_free_words` 是两个任务自启动以来的最小剩余栈字数，`usb_ready` 表示 USB 已配置且未挂起。`can_state` 使用控制接口的状态编号，`fdcan_irq_max_cycles`、`fdcan_error_events_lost`、`rx_dropped` 分别记录最近一次 CAN 启动以来的 IRQ 最大周期数、软件环丢弃的错误事件数和接收丢帧数。
 
@@ -29,7 +27,7 @@ App 调试日志从 PA9（USART1 TX，接串口适配器 RX，共地）输出，
 
 设备 ID `1209:0001` 是 pid.codes 的测试 ID，**仅限内部测试，不得随产品发布**。
 
-接口 0 兼容 gs_usb，接口 1 提供设备状态和 `GET_CAN_DIAG`。三个构建预设均使用 STM32G431 FDCAN。 [控制接口协议](docs/protocol/control.md)
+接口 0 兼容 gs_usb，接口 1 提供设备状态和 `GET_CAN_DIAG`。两个构建预设均使用 STM32G431 FDCAN。 [控制接口协议](docs/protocol/control.md)
 
 Linux 需手动绑定驱动：
 

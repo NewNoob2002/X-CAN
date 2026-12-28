@@ -4,6 +4,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* 镜像头占用的字节数，其后紧接向量表。与 app.ld 及签名参数一致。 */
+#define APP_HEADER_SIZE 0x200U
+
 /** MCUboot 镜像头中的版本。 */
 typedef struct
 {

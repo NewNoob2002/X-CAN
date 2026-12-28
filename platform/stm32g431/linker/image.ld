@@ -1,8 +1,5 @@
 ENTRY(Reset_Handler)
 
-/* MSP 供复位代码及异常处理使用，RTOS 任务另有独立的栈。 */
-stack_size = 1K;
-
 SECTIONS
 {
     .isr_vector ORIGIN(FLASH) :

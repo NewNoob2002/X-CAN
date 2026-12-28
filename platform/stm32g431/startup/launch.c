@@ -1,5 +1,6 @@
 #include "launch.h"
 
+#include "platform_clock.h"
 #include "stm32g4xx.h"
 
 #define VECTOR_STACK 0U
@@ -30,4 +31,19 @@ _Noreturn void platform_launch(uint32_t vector_table)
                    : [zero] "r"(0U), [stack] "r"(p_vectors[VECTOR_STACK]), [entry] "r"(p_vectors[VECTOR_ENTRY])
                    : "memory");
     __builtin_unreachable();
+}
+
+void platform_delay_ms(uint32_t duration_ms)
+{
+    SysTick->LOAD = (platform_clock_hz() / 1000U) - 1U;
+    SysTick->VAL = 0U;
+    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk | SysTick_CTRL_ENABLE_Msk;
+    while (duration_ms != 0U)
+    {
+        if ((SysTick->CTRL & SysTick_CTRL_COUNTFLAG_Msk) != 0U)
+        {
+            --duration_ms;
+        }
+    }
+    SysTick->CTRL = 0U;
 }
