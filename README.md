@@ -36,7 +36,7 @@ sudo modprobe gs_usb
 echo 1209 0001 | sudo tee /sys/bus/usb/drivers/gs_usb/new_id
 ```
 
-Windows 按 MS OS 2.0 描述符自动使用 WinUSB（未实测）。
+Windows 按 MS OS 2.0 描述符自动使用 WinUSB（已在 Windows 11 实测）。
 
 ## 升级固件
 
@@ -63,6 +63,30 @@ uv run tools/xcan_fw.py reboot
 ```
 
 若升级中断，重新连接 USB 后直接执行 `flash`，工具会从擦除 App 分区开始重新升级。若设备无法枚举为 App 或 Boot，可使用上文的 SWD 方法恢复 Boot，再通过 USB 升级。
+
+## Rust 维护命令
+
+在 `host/` 下运行 `cargo build -p xcan-tui`，以下示例使用 `target/debug/` 中的 `xcan-tui`（Windows 为 `xcan-tui.exe`）。`info` 列出设备及状态。连接多台 X-CAN 时，在命令上加 `--serial-number <USB UID>`。
+
+```sh
+xcan-tui info
+xcan-tui boot
+xcan-tui config show
+xcan-tui config set --hw-revision 1 --serial XCAN-001 --label bench
+xcan-tui reboot
+xcan-tui flash xcan_app.signed.bin
+xcan-tui inject --yes --start-can 500000 --sample-point 875 --width 2.5us
+xcan-tui can-test --count 1000 --nominal-bitrate 500000 --data-bitrate 2000000 \
+  --sample-point 875 --rate 500 --direction both --seed 1
+```
+
+签名仍使用上文的 Python 工具。`flash` 在访问 USB 前检查 MCUboot 镜像布局和 SHA-256 摘要，签名与设备公钥是否匹配由 Boot 在上传后确认。刷写可从 App 或 Boot 开始，`--no-reboot` 校验成功后留在 Boot。`config set` 保留未提供的字段，空字符串可清除产品序列号或标签。
+
+`inject` 会扰乱总线通信，只在隔离测试总线上使用。`--start-can <BITRATE>` 以指定的标称比特率启动 CAN，任务结束后关闭通道。`--sample-point` 以千分比指定，默认 875；省略 `--start-can` 时使用已经运行的通道。按 Ctrl-C 取消任务时，工具尝试上锁、显示最终状态并返回非零退出码。
+
+运行 `can-test` 时将 X-CAN 和 JCAN 直连，开启 X-CAN 的终端电阻，工具会开启 JCAN 的终端电阻。Linux 上 `can-test` 会在运行期间从 `gs_usb` 内核驱动接管接口 0。多台 JCAN 可用 `--jcan-serial-number` 选择。
+
+省略 `--data-bitrate` 对测经典 CAN，设置后混合测试经典 CAN 和 CAN FD。`--sample-point` 以千分比指定，`--rate` 是每方向每秒帧数（`0` 为不限速），`--direction` 支持 `both`、`xcan-to-jcan` 或 `jcan-to-xcan`。丢帧和额外收到的帧分别计数。每个测试方向须收到匹配帧，JCAN 自报的发送丢帧最多容许该方向发送量的 1%（下限为 1 帧），其他丢帧、内容不符和错误会使对测失败。
 
 ## CAN 使用
 

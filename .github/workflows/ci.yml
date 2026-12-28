@@ -47,3 +47,20 @@ jobs:
         run: |
           gem install ceedling -v 1.2.3 --no-document
           ceedling test:all
+
+  rust-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Check and test xcan-core and xcan-tui
+        working-directory: host
+        run: |
+          cargo clippy -p xcan-core -p xcan-tui --all-targets -- -D warnings
+          cargo test -p xcan-core -p xcan-tui

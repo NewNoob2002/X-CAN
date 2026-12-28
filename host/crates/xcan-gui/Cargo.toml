@@ -1,0 +1,15 @@
+[package]
+name = "xcan-gui"
+description = "Desktop GUI for X-CAN CAN/CAN-FD analyzer built with GPUI"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.100"
+license.workspace = true
+
+[dependencies]
+xcan-core.workspace = true
+gpui.workspace = true
+gpui-component.workspace = true
+
+[lints]
+workspace = true

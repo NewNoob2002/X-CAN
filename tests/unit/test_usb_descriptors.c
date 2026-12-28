@@ -12,6 +12,18 @@ static uint16_t le16(uint8_t const * p)
     return (uint16_t)(p[0] | (p[1] << 8));
 }
 
+/* UUID 错一个字节，Windows 就会忽略整个 MS OS 2.0 描述符。 */
+void test_bos_has_msos_platform_uuid(void)
+{
+    /* D8DD60DF-4589-4CC7-9CD2-659D9E648A9F，前三段为小端。 */
+    static uint8_t const uuid[16] = {
+        0xDFU, 0x60U, 0xDDU, 0xD8U, 0x89U, 0x45U, 0xC7U, 0x4CU,
+        0x9CU, 0xD2U, 0x65U, 0x9DU, 0x9EU, 0x64U, 0x8AU, 0x9FU,
+    };
+
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(uuid, &g_usb_desc_bos[9], sizeof(uuid));
+}
+
 void test_configuration_lengths_add_up(void)
 {
     uint32_t offset = 0U;

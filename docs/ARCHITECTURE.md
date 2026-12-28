@@ -208,3 +208,11 @@ M1～M3 期间 App 就链接在 0x0800C000，但没有 Boot 时无法独立启�
   TIM2 由下降沿启动单脉冲，CH1 与 CH2 的组合 PWM 形成注入窗口；窗口结束后计数继续，期间忽略新的触发。
   TIM4 在每个边沿清零，测量显性宽度，并以连续隐性不少于 7 个位时间识别帧间空闲（帧内填充规则限制为最多 5 位）。
 - 驱动已按实测扣除 14 ns 硬件路径偏置（PA1 高速输出），并在末次脉冲预留 14 个位时间保持期以覆盖 6+6 位主动错误标志回声。上板验证结果见 [M5 验证记录](validation/m5-plan.md)。
+
+## 11. M6 决定（2026-12-28 用户批准）
+
+- 上位机使用 Rust，以 Cargo workspace 置于 `host/`，按 `xcan-core` → `xcan-tui` → `xcan-gui` 分层并分三阶段（M6a / M6b / M6c）交付与验收。
+- UI 技术栈：TUI 使用 `ratatui`，GUI 使用 `gpui` + `gpui-component`；两者只依赖 `xcan-core`，不直接接触 USB 或 SocketCAN。
+- 传输层：控制接口（接口 1）与 Boot（接口 0）全平台统一使用纯 Rust `nusb`；CAN 数据通道默认提供 `nusb` 用户态 `gs_usb` 实现（跨 Windows/Linux 开箱即用），并在 Linux 上保留 SocketCAN 可选后端以便与 `candump`/`can0` 共存。
+- M6a 先支持刷入已签名镜像（`flash`/`boot`/`reboot`/`config`），开发阶段签名暂保留 `tools/xcan_fw.py sign`，待 Rust 上位机全部实机验收后再评估旧 Python 研发脚本的去留。
+- `xcan-core` 另支持 JCAN（JTool-CAN）适配器，实现同一个 `CanBus` 接口，便于用两台设备对测。协议由抓包得出，见 [JCAN USB 协议](protocol/jcan.md)。
