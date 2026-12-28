@@ -73,6 +73,10 @@ enum Command {
     /// Capture CAN frames to standard output or a file.
     Dump(traffic::DumpArgs),
     /// Send CAN frames and wait for transmit confirmation.
+    #[command(long_about = "Send CAN frames and wait for transmit confirmation.\n\n\
+        SocketCAN confirmation uses kernel echo and is weaker than direct USB confirmation. \
+        Physical interfaces require driver echo (IFF_ECHO). Virtual vcan and vxcan are supported. \
+        One-shot, controller loopback and listen-only modes are unsupported for SocketCAN sending.")]
     Send(traffic::SendArgs),
 }
 

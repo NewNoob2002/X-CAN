@@ -267,8 +267,13 @@ pub(crate) fn send(args: SendArgs, serial: Option<&str>) -> CliResult {
     let config = args.channel.config(serial, false, args.frame.fd);
     let cancelled = interrupt_flag()?;
     let mut session = Session::open(config)?;
-    if await_open(&session, &cancelled)?.is_none() {
+    let Some(SessionBatch { source, .. }) = await_open(&session, &cancelled)? else {
         return Err(XcanError::SessionCancelled.into());
+    };
+    if matches!(source, Some(Source::SocketCan(_))) {
+        eprintln!(
+            "SocketCAN confirmation uses kernel echo (driver-reported on physical interfaces) and is weaker than direct USB confirmation."
+        );
     }
     let result = if let Some(period) = args.period {
         session

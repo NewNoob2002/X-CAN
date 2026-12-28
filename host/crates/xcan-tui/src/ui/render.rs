@@ -1146,6 +1146,8 @@ fn build_tx_banner_lines(view: &LiveSessionView, lang: Lang) -> Vec<Line<'static
             lang.err_channel_not_running(),
             Style::default().fg(Color::Red),
         ))
+    } else if view.is_socketcan() {
+        Line::from(text.tx_socketcan_confirmation)
     } else {
         Line::from("")
     };
@@ -1196,7 +1198,7 @@ fn render_modal(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
     match &app.modal {
         Modal::None => {}
         Modal::Filter(form) => render_filter_modal(frame, area, form, app.lang),
-        Modal::Tx(form) => render_tx_modal(frame, area, form, app.lang),
+        Modal::Tx(form) => render_tx_modal(frame, area, form, app),
         Modal::Record(form) => render_record_modal(frame, area, form, app.lang),
         Modal::OverwriteConfirm { path, .. } => {
             let body = app.lang.overwrite_prompt(&path.to_string_lossy());
@@ -1390,8 +1392,8 @@ fn render_filter_modal(frame: &mut Frame, area: Rect, form: &FilterForm, lang: L
     }
 }
 
-fn render_tx_modal(frame: &mut Frame, area: Rect, form: &TxForm, lang: Lang) {
-    let text = lang.text();
+fn render_tx_modal(frame: &mut Frame, area: Rect, form: &TxForm, app: &App) {
+    let text = app.lang.text();
     let title = if !form.is_periodic {
         text.modal_send_title
     } else if form.editing_slot.is_some() {
@@ -1408,7 +1410,17 @@ fn render_tx_modal(frame: &mut Frame, area: Rect, form: &TxForm, lang: Lang) {
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let (lines, cursor_pos) = build_tx_modal_lines(form, lang, inner);
+    let (mut lines, cursor_pos) = build_tx_modal_lines(form, app.lang, inner);
+    if app
+        .session
+        .as_ref()
+        .is_some_and(LiveSessionView::is_socketcan)
+    {
+        lines.push(Line::from(truncate_to_width(
+            text.tx_socketcan_confirmation,
+            usize::from(inner.width),
+        )));
+    }
     frame.render_widget(Paragraph::new(lines), inner);
     if let Some((cx, cy)) = cursor_pos
         && cx < inner.x + inner.width

@@ -16,6 +16,7 @@ rust_decimal.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 # recvmsg exposes SocketCAN's MSG_CONFIRM and kernel receive-drop counter.
 libc = "0.2"
+neli = "0.7.5"
 socketcan.workspace = true
 
 [lints]

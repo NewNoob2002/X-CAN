@@ -849,6 +849,23 @@ fn filtering_while_paused_uses_the_frozen_frames_and_ids() {
 }
 
 #[test]
+fn socketcan_transmit_views_explain_confirmation_in_both_languages() {
+    for lang in [Lang::En, Lang::Zh] {
+        let mut app = running_app(
+            lang,
+            Source::SocketCan("can0".into()),
+            UsbChannel::default(),
+        );
+        app.active_tab = ActiveTab::Transmit;
+        let note = lang.text().tx_socketcan_confirmation;
+        assert!(render_to_string(&app, 80, 24).contains(note));
+        app.active_tab = ActiveTab::LiveFrames;
+        let _ = app.handle_key(press(KeyCode::Char('t')), Instant::now());
+        assert!(render_to_string(&app, 80, 24).contains(note));
+    }
+}
+
+#[test]
 fn missed_periods_are_visible_at_80_columns_in_both_languages() {
     for (lang, label) in [(Lang::En, "missed-periods:7"), (Lang::Zh, "错过周期:7")] {
         let mut app = sample_session_app(lang);

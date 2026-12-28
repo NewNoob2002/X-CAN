@@ -1,13 +1,25 @@
 //! Linux `SocketCAN` backend for classic CAN and CAN-FD.
 
+use std::ffi::CStr;
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::ptr;
 use std::time::{Duration, Instant};
 
+use neli::{
+    consts::{
+        nl::NlmF,
+        rtnl::{Iff, Ifla, IflaInfo, RtAddrFamily, Rtm},
+        socket::NlFamily,
+    },
+    nl::{NlPayload, Nlmsghdr, NlmsghdrBuilder},
+    rtnl::{Ifinfomsg, IfinfomsgBuilder, Rtattr},
+    socket::synchronous::NlSocketHandle,
+    utils::Groups,
+};
 use socketcan::{
-    CanAnyFrame, CanDataFrame, CanErrorFrame, CanFdFrame, CanFdSocket, CanInterface,
+    CanAddr, CanAnyFrame, CanDataFrame, CanErrorFrame, CanFdFrame, CanFdSocket, CanInterface,
     CanRemoteFrame, EmbeddedFrame, ExtendedId, Frame, Id, Socket, SocketOptions, StandardId,
     id::{ERR_MASK_ALL, FdFlags},
 };
@@ -20,6 +32,7 @@ use crate::types::{BusStatus, CanFrame, CanState, FrameDirection};
 pub struct SocketCanBus {
     socket: Option<CanFdSocket>,
     interface: CanInterface,
+    index: u32,
     gs_usb: bool,
     kernel_drops: u32,
     dropped: u64,
@@ -28,14 +41,17 @@ pub struct SocketCanBus {
 impl SocketCanBus {
     /// Open an interface with CAN-FD and error frame reception enabled.
     pub fn open(interface: &str) -> Result<Self> {
-        let socket = CanFdSocket::open(interface)?;
+        let address = CanAddr::from_iface(interface)?;
+        let index = address.ifindex();
+        let socket = CanFdSocket::open_addr(&address)?;
         socket.set_error_filter_accept_all()?;
         socket.set_socket_option_int(libc::SOL_SOCKET, libc::SO_RXQ_OVFL, 1)?;
         socket.set_write_timeout(Duration::from_millis(10))?;
         let gs_usb = is_gs_usb(interface);
         Ok(Self {
             socket: Some(socket),
-            interface: CanInterface::open(interface).map_err(io::Error::other)?,
+            interface: CanInterface::open_iface(index),
+            index,
             gs_usb,
             kernel_drops: 0,
             dropped: 0,
@@ -129,8 +145,7 @@ impl CanBus for SocketCanBus {
         }
         // Discard queued frames and confirmations from before the restart.
         let socket = self.socket()?;
-        let index = self.interface.details().map_err(io::Error::other)?.index;
-        let replacement = CanFdSocket::open_iface(index)?;
+        let replacement = CanFdSocket::open_iface(self.index)?;
         replacement.set_error_filter_accept_all()?;
         replacement.set_socket_option_int(libc::SOL_SOCKET, libc::SO_RXQ_OVFL, 1)?;
         replacement.set_write_timeout(Duration::from_millis(10))?;
@@ -162,10 +177,84 @@ impl CanBus for SocketCanBus {
     }
 
     fn require_tx_confirmation(&mut self) -> Result<()> {
-        // MSG_CONFIRM can be a software echo. Even with gs_usb, the driver fills the
-        // echo from the original skb, hiding the empty USB response to a rejected frame.
-        Err(XcanError::TxConfirmationUnavailable)
+        require_kernel_confirmation(self.index)?;
+        self.socket()?.set_recv_own_msgs(true)?;
+        Ok(())
     }
+}
+
+fn require_kernel_confirmation(index: u32) -> Result<()> {
+    let socket = NlSocketHandle::connect(NlFamily::Route, None, Groups::empty())
+        .map_err(io::Error::other)?;
+    let request = IfinfomsgBuilder::default()
+        .ifi_family(RtAddrFamily::Unspecified)
+        .ifi_index(index.cast_signed())
+        .build()
+        .map_err(io::Error::other)?;
+    let message = NlmsghdrBuilder::default()
+        .nl_type(Rtm::Getlink)
+        .nl_flags(NlmF::REQUEST)
+        .nl_payload(NlPayload::Payload(request))
+        .build()
+        .map_err(io::Error::other)?;
+    socket.send(&message).map_err(io::Error::other)?;
+    let reply = socket
+        .recv::<Rtm, Ifinfomsg>()
+        .map_err(io::Error::other)?
+        .0
+        .next()
+        .transpose()
+        .map_err(io::Error::other)?;
+    match reply.as_ref().map(Nlmsghdr::nl_payload) {
+        Some(NlPayload::Payload(link)) => check_tx_confirmation(link),
+        Some(NlPayload::Err(error)) => Err(map_socket_error(io::Error::from_raw_os_error(
+            -error.error(),
+        ))),
+        _ => Err(XcanError::Protocol(
+            "missing SocketCAN link information".into(),
+        )),
+    }
+}
+
+fn check_tx_confirmation(link: &Ifinfomsg) -> Result<()> {
+    let attrs = link.rtattrs().get_attr_handle();
+    let info = attrs
+        .get_attribute(Ifla::Linkinfo)
+        .map(Rtattr::get_attr_handle::<IflaInfo>)
+        .transpose()
+        .map_err(io::Error::other)?;
+    let virtual_can = info
+        .as_ref()
+        .and_then(|info| info.get_attribute(IflaInfo::Kind))
+        .and_then(|kind| CStr::from_bytes_until_nul(kind.rta_payload().as_ref()).ok())
+        .is_some_and(|kind| matches!(kind.to_bytes(), b"vcan" | b"vxcan"));
+    // IFF_ECHO disables the CAN core's software fallback. Virtual links have no physical bus.
+    if !virtual_can && !link.ifi_flags().contains(Iff::ECHO) {
+        return Err(XcanError::TxConfirmationUnavailable);
+    }
+    if let Some(data) = info
+        .as_ref()
+        .and_then(|info| info.get_attribute(IflaInfo::Data))
+    {
+        let can = data.get_attr_handle::<u16>().map_err(io::Error::other)?;
+        if let Some(mode) = can.get_attribute(libc::IFLA_CAN_CTRLMODE as u16) {
+            // The UAPI can_ctrlmode contains two native-endian u32s, mask then flags.
+            let flags = mode
+                .rta_payload()
+                .as_ref()
+                .get(4..8)
+                .and_then(|flags| flags.try_into().ok())
+                .map(u32::from_ne_bytes)
+                .ok_or_else(|| XcanError::Protocol("invalid SocketCAN control mode".into()))?;
+            let unsuitable = libc::CAN_CTRLMODE_ONE_SHOT
+                | libc::CAN_CTRLMODE_LOOPBACK
+                | libc::CAN_CTRLMODE_LISTENONLY;
+            if flags & unsuitable != 0 {
+                return Err(XcanError::TxConfirmationUnavailable);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn map_socket_error(error: io::Error) -> XcanError {
@@ -355,4 +444,82 @@ pub fn find_xcan_socketcan_interfaces() -> Vec<String> {
         .collect::<Vec<_>>();
     interfaces.sort_unstable();
     interfaces
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neli::{
+        rtnl::RtattrBuilder,
+        types::{Buffer, RtBuffer},
+    };
+
+    fn link(kind: &str, flags: Iff, mode: Option<u32>) -> Ifinfomsg {
+        let mut info = RtattrBuilder::default()
+            .rta_type(Ifla::Linkinfo)
+            .rta_payload(Buffer::new())
+            .build()
+            .unwrap()
+            .nest(
+                &RtattrBuilder::default()
+                    .rta_type(IflaInfo::Kind)
+                    .rta_payload(kind)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        if let Some(mode_flags) = mode {
+            let mode = [0u32.to_ne_bytes(), mode_flags.to_ne_bytes()].concat();
+            let data = RtattrBuilder::default()
+                .rta_type(IflaInfo::Data)
+                .rta_payload(Buffer::new())
+                .build()
+                .unwrap()
+                .nest(
+                    &RtattrBuilder::default()
+                        .rta_type(libc::IFLA_CAN_CTRLMODE as u16)
+                        .rta_payload(Buffer::from(mode))
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap();
+            info = info.nest(&data).unwrap();
+        }
+        let mut attrs = RtBuffer::new();
+        attrs.push(info);
+        IfinfomsgBuilder::default()
+            .ifi_family(RtAddrFamily::Unspecified)
+            .ifi_flags(flags)
+            .rtattrs(attrs)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn accepts_driver_echo_or_known_virtual_link_and_rejects_fallback_on_physical_link() {
+        assert!(check_tx_confirmation(&link("can", Iff::ECHO, Some(0))).is_ok());
+        for kind in ["vcan", "vxcan"] {
+            assert!(check_tx_confirmation(&link(kind, Iff::empty(), None)).is_ok());
+        }
+        for kind in ["can", "vcan-bridge"] {
+            assert!(matches!(
+                check_tx_confirmation(&link(kind, Iff::empty(), Some(0))),
+                Err(XcanError::TxConfirmationUnavailable)
+            ));
+        }
+    }
+
+    #[test]
+    fn refuses_restricted_controller_modes_even_with_driver_echo() {
+        for mode in [
+            libc::CAN_CTRLMODE_ONE_SHOT,
+            libc::CAN_CTRLMODE_LOOPBACK,
+            libc::CAN_CTRLMODE_LISTENONLY,
+        ] {
+            assert!(matches!(
+                check_tx_confirmation(&link("can", Iff::ECHO, Some(mode))),
+                Err(XcanError::TxConfirmationUnavailable)
+            ));
+        }
+    }
 }

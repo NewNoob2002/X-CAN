@@ -118,7 +118,9 @@ xcan-tui send --data-bitrate 2000000 --period 100ms --count 10 '123##1AABB'
 
 `dump` 默认写标准输出，支持 `text`、`csv`、`jsonl` 和 `candump`，可用 `--count` 或 `--duration` 自动结束。按 Ctrl-C 会刷新输出并停止采集。输出文件默认要求不存在，使用 `--force` 才允许覆盖。文本和 candump 使用主机时间，CSV 和 JSONL 保留设备微秒时间戳，JCAN 和 SocketCAN 的该字段为空。
 
-`send` 只在收到发送确认后返回成功。未指定周期时默认发送一次，指定 `--period` 后可用 `--count` 限定次数。发送请选择 X-CAN 或 JCAN USB 数据源。SocketCAN 可用于采集，其本地回显无法证明设备已发送帧。
+`send` 只在收到发送确认后返回成功。未指定周期时默认发送一次，指定 `--period` 后可用 `--count` 限定次数。SocketCAN 的确认来自内核。物理接口须设置 `IFF_ECHO`，由接口驱动回显，确认弱于直连 USB。`vcan` 和 `vxcan` 也支持内核回显，适用于无物理总线的测试。禁止在不重发（one-shot）、控制器回环或只听模式下使用 SocketCAN 发送。参见 [Linux SocketCAN 文档](https://docs.kernel.org/networking/can.html#returned-message-flags)。
+
+直连 USB 的已知限制：取消 bulk OUT 请求后，工作线程需要等待系统返回取消结果。若系统始终未完成取消，工作线程会继续等待。TUI 仍按时退出并恢复终端，超时退出时录制可能未完成刷盘。
 
 ## CAN 使用
 
