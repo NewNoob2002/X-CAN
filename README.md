@@ -38,6 +38,32 @@ echo 1209 0001 | sudo tee /sys/bus/usb/drivers/gs_usb/new_id
 
 Windows 按 MS OS 2.0 描述符自动使用 WinUSB（未实测）。
 
+## 升级固件
+
+从 Debug 或 Release 构建的 App ELF 导出 BIN，再用 `uv` 运行升级工具。
+
+```sh
+arm-none-eabi-objcopy -O binary build/Release/xcan_app.elf xcan_app.bin
+uv run tools/xcan_fw.py sign xcan_app.bin -o xcan_app.signed.bin
+uv run tools/xcan_fw.py info
+uv run tools/xcan_fw.py flash xcan_app.signed.bin
+```
+
+默认使用仓库内的开发密钥和 `app/fw/version.h` 中的版本，可用 `--version` 覆盖签名镜像头版本。开发密钥签出的镜像不得出货。发布私钥须保存在仓库外，签名时只能通过 `--key` 指定其路径，Boot 须内置配套公钥。
+
+`flash` 会切换到 Boot、写入并校验镜像，再启动 App 并显示版本。用 `--no-reboot` 留在 Boot。多台设备同时连接时，用 `--serial-number` 指定工具列出的芯片 UID 序列号。Linux 权限不足时，可将 `tools/60-xcan.rules` 安装到 `/etc/udev/rules.d/`，重新加载规则后重新插入设备。
+
+在 App 中先运行 `boot` 进入 Boot，再读取或写入配置。`config set` 保留未指定的字段，并回读确认写入结果。
+
+```sh
+uv run tools/xcan_fw.py boot
+uv run tools/xcan_fw.py config show
+uv run tools/xcan_fw.py config set --hw-revision 1 --serial XCAN-001 --label bench
+uv run tools/xcan_fw.py reboot
+```
+
+若升级中断，重新连接 USB 后直接执行 `flash`，工具会从擦除 App 分区开始重新升级。若设备无法枚举为 App 或 Boot，可使用上文的 SWD 方法恢复 Boot，再通过 USB 升级。
+
 ## CAN 使用
 
 接口名以实际分配结果为准。以 500 kbit/s 启动经典 CAN，再切换到 500 kbit/s 仲裁、2 Mbit/s 数据段的 CAN FD：
