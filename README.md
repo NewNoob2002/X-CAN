@@ -88,6 +88,22 @@ xcan-tui can-test --count 1000 --nominal-bitrate 500000 --data-bitrate 2000000 \
 
 省略 `--data-bitrate` 对测经典 CAN，设置后混合测试经典 CAN 和 CAN FD。`--sample-point` 以千分比指定，`--rate` 是每方向每秒帧数（`0` 为不限速），`--direction` 支持 `both`、`xcan-to-jcan` 或 `jcan-to-xcan`。丢帧和额外收到的帧分别计数。每个测试方向须收到匹配帧，JCAN 自报的发送丢帧最多容许该方向发送量的 1%（下限为 1 帧），其他丢帧、内容不符和错误会使对测失败。
 
+### 采集与发送
+
+```sh
+xcan-tui sources
+xcan-tui dump --listen-only --nominal-bitrate 500000 --duration 5s
+xcan-tui dump --source socketcan:can0 --id 123 --mask 7FF --format candump --output capture.log
+xcan-tui send '123#1122'
+xcan-tui send --data-bitrate 2000000 --period 100ms --count 10 '123##1AABB'
+```
+
+只连接一个设备时可以省略 `--source`。有多个设备时，从 `sources` 的结果中选择 `xcan:<USB 序列号>`、`jcan:<USB 序列号>` 或 `socketcan:<接口>`。USB 默认以 500 kbit/s 正常模式启动，可以用 `--listen-only` 让 `dump` 仅监听，用 `--termination` 开启 JCAN 的终端电阻。SocketCAN 的比特率、FD、监听模式和终端电阻由系统配置。
+
+`dump` 默认写标准输出，支持 `text`、`csv`、`jsonl` 和 `candump`，可用 `--count` 或 `--duration` 自动结束。按 Ctrl-C 会刷新输出并停止采集。输出文件默认要求不存在，使用 `--force` 才允许覆盖。文本和 candump 使用主机时间，CSV 和 JSONL 保留设备微秒时间戳，JCAN 和 SocketCAN 的该字段为空。
+
+`send` 只在收到发送确认后返回成功。未指定周期时默认发送一次，指定 `--period` 后可用 `--count` 限定次数。SocketCAN 发送确认支持工作在正常非单次发送模式的 `gs_usb` 接口。其他 SocketCAN 接口可用于采集。
+
 ## CAN 使用
 
 接口名以实际分配结果为准。以 500 kbit/s 启动经典 CAN，再切换到 500 kbit/s 仲裁、2 Mbit/s 数据段的 CAN FD：

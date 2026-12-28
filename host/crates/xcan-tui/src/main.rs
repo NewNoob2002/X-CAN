@@ -1,4 +1,6 @@
-//! Command-line maintenance and bench tests for X-CAN.
+//! Command-line CAN capture, transmission, maintenance, and bench tests for X-CAN.
+
+mod traffic;
 
 use std::error::Error;
 use std::fs::File;
@@ -29,7 +31,7 @@ use xcan_core::{
 type CliResult<T = ()> = Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
-#[command(version, about = "X-CAN maintenance and CAN bus tests")]
+#[command(version, about = "X-CAN CAN bus analysis and maintenance")]
 struct Cli {
     /// Select X-CAN by USB chip UID (see info).
     #[arg(long, global = true)]
@@ -62,6 +64,12 @@ enum Command {
     Inject(InjectArgs),
     /// Exchange and verify random frames between X-CAN and JCAN on a test bus.
     CanTest(CanTestArgs),
+    /// List selectable CAN sources.
+    Sources,
+    /// Capture CAN frames to standard output or a file.
+    Dump(traffic::DumpArgs),
+    /// Send CAN frames and wait for transmit confirmation.
+    Send(traffic::SendArgs),
 }
 
 #[derive(Subcommand)]
@@ -244,6 +252,9 @@ fn run(cli: Cli) -> CliResult {
         }
         Command::Inject(args) => inject(discovery, serial, &args)?,
         Command::CanTest(args) => can_test(discovery, serial, &args)?,
+        Command::Sources => traffic::sources()?,
+        Command::Dump(args) => traffic::dump(&args, serial)?,
+        Command::Send(args) => traffic::send(args, serial)?,
     }
     Ok(())
 }
