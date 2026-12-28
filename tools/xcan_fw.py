@@ -482,6 +482,8 @@ def run_usb(args):
 
 
 def reboot_app(bus, device):
+    if device.pid == BOOT_PID and not get_info(device)[5] & 2:
+        raise ToolError("App 镜像无效，无法启动，请先执行 flash。")
     with switch_mode(bus, device, APP_PID) as app:
         print(f"{app.serial} 已进入 App，版本 {app_version(get_info(app))}。")
 
