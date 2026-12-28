@@ -85,10 +85,12 @@ static _Noreturn void serve(platform_reset_info_t const * p_reset, boot_reason_t
     };
     (void)memcpy(params.device_id, p_reset->unique_id, sizeof(params.device_id));
     fw_update_init(&params);
+    flash_set_stall_hooks(usb_cherry_quiesce, usb_cherry_resume);
 
     /* 状态灯常亮表示停在 Boot（App 为闪烁）；错误灯表示 USB 不可用，只能用 SWD 恢复。 */
     led_set(LED_STATUS, true);
     led_set(LED_ERROR, !usb_init(&callbacks));
+    platform_irq_enable();
 
     for (;;)
     {

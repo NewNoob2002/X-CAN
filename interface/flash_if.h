@@ -44,4 +44,12 @@ bool flash_erase_page(uint32_t address);
  */
 bool flash_program(uint32_t address, void const * p_data, uint32_t length);
 
+/**
+ * @brief 登记擦除和编程前后各调用一次的函数。擦写时 CPU 停止取指，供外设驱动避开这段停顿。
+ *        未登记时不调用。仅在初始化时由 Boot 主循环调用。
+ * @param begin 擦写即将开始，可以有界等待。
+ * @param end 擦写已经结束，无论成败。
+ */
+void flash_set_stall_hooks(void (*begin)(void), void (*end)(void));
+
 #endif

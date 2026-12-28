@@ -13,6 +13,9 @@
  */
 _Noreturn void platform_launch(uint32_t vector_table);
 
+/** @brief 打开可屏蔽中断。复位入口会屏蔽中断，App 由调度器打开，Boot 须自行调用。 */
+void platform_irq_enable(void);
+
 /**
  * @brief 忙等指定时间。占用 SysTick，仅供没有调度器的 Boot 使用。
  * @param duration_ms 毫秒数。

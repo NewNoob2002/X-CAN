@@ -37,7 +37,32 @@
 static volatile bool s_ecc_guard_active;
 static volatile bool s_ecc_fault;
 
+static void (*s_stall_begin)(void);
+static void (*s_stall_end)(void);
+
 void NMI_Handler(void);
+
+void flash_set_stall_hooks(void (*begin)(void), void (*end)(void))
+{
+    s_stall_begin = begin;
+    s_stall_end = end;
+}
+
+static void stall_begin(void)
+{
+    if (s_stall_begin != NULL)
+    {
+        s_stall_begin();
+    }
+}
+
+static void stall_end(void)
+{
+    if (s_stall_end != NULL)
+    {
+        s_stall_end();
+    }
+}
 
 /**
  * @brief 有界等待 FLASH_SR.BSY 清零。
@@ -240,6 +265,7 @@ bool flash_erase_page(uint32_t address)
     }
 
     bool ok = false;
+    stall_begin();
     if (wait_not_busy(FLASH_ERASE_BSY_POLLS) && flash_unlock())
     {
         /* RM0440 §5.3.6：擦除前清除残留错误标志，否则硬件置 PGSERR。 */
@@ -256,6 +282,7 @@ bool flash_erase_page(uint32_t address)
     }
     flash_lock();
     flush_caches(true);
+    stall_end();
 
     if (!ok)
     {
@@ -290,6 +317,7 @@ bool flash_program(uint32_t address, void const * p_data, uint32_t length)
     }
 
     bool ok = false;
+    stall_begin();
     if (wait_not_busy(FLASH_PROGRAM_BSY_POLLS) && flash_unlock())
     {
         /* RM0440 §5.3.7：编程前清除残留错误标志，再置 PG 按 64 位双字写入。 */
@@ -326,6 +354,7 @@ bool flash_program(uint32_t address, void const * p_data, uint32_t length)
     }
     flash_lock();
     flush_caches(true);
+    stall_end();
 
     if (!ok)
     {

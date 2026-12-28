@@ -33,6 +33,11 @@ _Noreturn void platform_launch(uint32_t vector_table)
     __builtin_unreachable();
 }
 
+void platform_irq_enable(void)
+{
+    __enable_irq();
+}
+
 void platform_delay_ms(uint32_t duration_ms)
 {
     SysTick->LOAD = (platform_clock_hz() / 1000U) - 1U;

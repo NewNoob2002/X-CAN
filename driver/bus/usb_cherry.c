@@ -45,8 +45,13 @@ static _Alignas(4) uint8_t s_tx_buffer[USB_BULK_TRANSFER_MAX];
 
 /* EP0 OUT 数据阶段尚可接收的字节数。 */
 static uint32_t s_ep0_out_remaining;
+/* 等待 EP0 空闲的上限。144 MHz 下不少于 20 ms，只在主机中途放弃传输时用尽。 */
+#define QUIESCE_POLLS 150000U
 /* 最近一次已接受的 OUT 厂商请求是否仍在等待 EP0 IN 状态阶段（ZLP）被主机确认。 */
 static atomic_bool s_ep0_in_status_pending;
+/* 当前控制传输尚未走完状态阶段。 */
+static atomic_bool s_ep0_active;
+static bool s_ep0_host_to_device;
 
 int __real_usbd_ep_set_stall(uint8_t busid, uint8_t const ep);
 void __real_usbd_event_ep0_setup_complete_handler(uint8_t busid, uint8_t * p_setup);
@@ -137,6 +142,7 @@ static void set_not_ready(void)
 {
     abort_transfers();
     atomic_store(&s_ep0_in_status_pending, false);
+    atomic_store(&s_ep0_active, false);
     if (s_ready)
     {
         s_ready = false;
@@ -206,6 +212,7 @@ int __wrap_usbd_ep_set_stall(uint8_t busid, uint8_t const ep)
     {
         /* 上游只 STALL IN；带 OUT 数据的请求会一直 NAK 到主机超时。 */
         (void)__real_usbd_ep_set_stall(busid, USB_CONTROL_OUT_EP0);
+        atomic_store(&s_ep0_active, false);
     }
     else if (p_profile->has_bulk_endpoints && (ep == p_profile->ep_in))
     {
@@ -269,13 +276,15 @@ int __wrap_usbd_ep_is_stalled(uint8_t busid, uint8_t const ep, uint8_t * p_stall
 
 void __wrap_usbd_event_ep0_setup_complete_handler(uint8_t busid, uint8_t * p_setup)
 {
+    atomic_store(&s_ep0_active, true);
+    s_ep0_host_to_device = (p_setup[0] & 0x80U) == 0U;
     s_ep0_out_remaining = 0U;
     if (!usb_setup_allowed(p_setup))
     {
         (void)__wrap_usbd_ep_set_stall(busid, USB_CONTROL_IN_EP0);
         return;
     }
-    if ((p_setup[0] & 0x80U) == 0U)
+    if (s_ep0_host_to_device)
     {
         s_ep0_out_remaining = (uint32_t)p_setup[6] | ((uint32_t)p_setup[7] << 8);
     }
@@ -294,6 +303,11 @@ void __wrap_usbd_event_ep_out_complete_handler(uint8_t busid, uint8_t ep, uint32
             return;
         }
         s_ep0_out_remaining -= nbytes;
+        if (nbytes == 0U)
+        {
+            /* IN 请求的状态阶段。 */
+            atomic_store(&s_ep0_active, false);
+        }
     }
 
     __real_usbd_event_ep_out_complete_handler(busid, ep, nbytes);
@@ -434,6 +448,33 @@ void USB_LP_IRQHandler(void)
     {
         atomic_store(&s_ep0_in_status_pending, false);
     }
+    if (s_ep0_host_to_device && (s_ep0_out_remaining == 0U)
+        && ((USB->EP0R & USB_EPTX_STAT) != USB_EP_TX_VALID))
+    {
+        /* OUT 请求的状态阶段。 */
+        atomic_store(&s_ep0_active, false);
+    }
+}
+
+void usb_cherry_quiesce(void)
+{
+    for (uint32_t count = QUIESCE_POLLS;; --count)
+    {
+        NVIC_DisableIRQ(USB_LP_IRQn);
+        __DSB();
+        __ISB();
+        if ((count == 0U) || (!atomic_load(&s_ep0_active) && ((USB->ISTR & USB_ISTR_CTR) == 0U)))
+        {
+            return;
+        }
+        NVIC_EnableIRQ(USB_LP_IRQn);
+        __ISB();
+    }
+}
+
+void usb_cherry_resume(void)
+{
+    NVIC_EnableIRQ(USB_LP_IRQn);
 }
 
 bool usb_cherry_ep0_status_pending(void)
