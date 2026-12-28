@@ -59,7 +59,7 @@ impl ChannelArgs {
                 sample_point: self.sample_point,
                 data_sample_point: self.data_sample_point,
                 listen_only,
-                jcan_termination: self.termination,
+                jcan_termination: self.termination.then_some(true),
             },
             ..SessionConfig::default()
         }

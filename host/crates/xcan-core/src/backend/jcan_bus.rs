@@ -71,6 +71,15 @@ impl<B: BulkTransport> JcanBus<B> {
         config: CanChannelConfig,
         termination: bool,
     ) -> Result<Self> {
+        Self::start_with_termination(command, events, config, Some(termination))
+    }
+
+    pub(crate) fn start_with_termination(
+        command: B,
+        events: B,
+        config: CanChannelConfig,
+        termination: Option<bool>,
+    ) -> Result<Self> {
         jcan::validate_config(&config)?;
         let mut bus = Self {
             command,
@@ -101,7 +110,9 @@ impl<B: BulkTransport> JcanBus<B> {
             bus.set_param(jcan::PARAM_DATA_TIMING, &jcan::encode_bit_timing(data))?;
         }
         bus.set_param(jcan::PARAM_FD_STANDARD, &[0])?;
-        bus.set_param(jcan::PARAM_TERMINATION, &[u8::from(termination)])?;
+        if let Some(termination) = termination {
+            bus.set_param(jcan::PARAM_TERMINATION, &[u8::from(termination)])?;
+        }
         bus.set_param(jcan::PARAM_BUS_OFF_RECOVERY, &[0])?;
         bus.set_param(jcan::PARAM_RETRANSMIT, &[1])?;
         bus.restart()?;
@@ -239,6 +250,9 @@ impl<B: BulkTransport> JcanBus<B> {
                         ..frame
                     });
                 }
+                if self.in_flight.is_empty() {
+                    self.drains_at.clear();
+                }
             }
             Event::Counters { tx, rx } => {
                 self.counters = (tx, rx);
@@ -249,7 +263,8 @@ impl<B: BulkTransport> JcanBus<B> {
                 if code != 0 {
                     self.disturbed = true;
                     if self.config.modes.berr_reporting {
-                        self.backlog.push(bus_error_frame(code, self.counters));
+                        let counters = self.counters_reported.then_some(self.counters);
+                        self.backlog.push(bus_error_frame(code, counters));
                     }
                 }
             }
@@ -262,7 +277,8 @@ impl<B: BulkTransport> JcanBus<B> {
                     _ if status & jcan::STATUS_WARNING != 0 => CanState::ErrorWarning,
                     _ => CanState::ErrorActive,
                 };
-                self.backlog.push(state_frame(self.state, self.counters));
+                let counters = self.counters_reported.then_some(self.counters);
+                self.backlog.push(state_frame(self.state, counters));
             }
             Event::Stats { load, .. } => {
                 self.load = (load <= 10_000).then(|| (load, Instant::now()));
@@ -272,25 +288,24 @@ impl<B: BulkTransport> JcanBus<B> {
 
     /// Whether the device surely has room for another frame.
     fn has_room(&mut self) -> bool {
-        if self.in_flight.len() < TX_QUEUE_LEN {
-            return true;
-        }
-        // Beyond that, rely on the estimate only while the device keeps reporting progress.
         let now = Instant::now();
         while self.drains_at.front().is_some_and(|&at| at <= now) {
             self.drains_at.pop_front();
         }
-        let queue_limit = if self
+        if self
             .last_other_traffic
             .is_some_and(|last| now - last < OTHER_TRAFFIC_RECENT)
         {
-            1
-        } else {
-            TX_QUEUE_LEN
-        };
-        !self.disturbed
-            && self.last_done.is_some_and(|done| now - done < DONE_FRESH)
-            && self.drains_at.len() < queue_limit
+            return self.drains_at.is_empty()
+                && (self.in_flight.is_empty()
+                    || (!self.disturbed
+                        && self.last_done.is_some_and(|done| now - done < DONE_FRESH)));
+        }
+        // Beyond the physical queue, rely on the estimate only while reports show progress.
+        self.in_flight.len() < TX_QUEUE_LEN
+            || (!self.disturbed
+                && self.last_done.is_some_and(|done| now - done < DONE_FRESH)
+                && self.drains_at.len() < TX_QUEUE_LEN)
     }
 
     fn tx_payload(&self, frame: &CanFrame) -> Result<[u8; jcan::SEND_LEN]> {
@@ -464,11 +479,14 @@ fn drain(bulk: &impl BulkTransport) -> Result<()> {
 }
 
 /// Build an error frame as Linux `can/error.h` defines it, like X-CAN sends them.
-fn error_frame(id: u32, mut data: [u8; 8], counters: (u8, u8)) -> CanFrame {
+fn error_frame(mut id: u32, mut data: [u8; 8], counters: Option<(u8, u8)>) -> CanFrame {
     const ERROR_COUNTERS: u32 = 0x200;
-    (data[6], data[7]) = counters;
+    if let Some(known) = counters {
+        (data[6], data[7]) = known;
+        id |= ERROR_COUNTERS;
+    }
     CanFrame {
-        id: id | ERROR_COUNTERS,
+        id,
         extended: false,
         rtr: false,
         error: true,
@@ -482,9 +500,9 @@ fn error_frame(id: u32, mut data: [u8; 8], counters: (u8, u8)) -> CanFrame {
     }
 }
 
-fn state_frame(state: CanState, counters: (u8, u8)) -> CanFrame {
+fn state_frame(state: CanState, counters: Option<(u8, u8)>) -> CanFrame {
     const ERROR_CONTROLLER: u32 = 0x04;
-    let (tx, rx) = counters;
+    let (tx, rx) = counters.unwrap_or_default();
     let bits = |limit: u8, rx_bit: u8, tx_bit: u8| {
         (if rx >= limit { rx_bit } else { 0 }) | (if tx >= limit { tx_bit } else { 0 })
     };
@@ -497,7 +515,7 @@ fn state_frame(state: CanState, counters: (u8, u8)) -> CanFrame {
     error_frame(id, [0, detail, 0, 0, 0, 0, 0, 0], counters)
 }
 
-fn bus_error_frame(code: u8, counters: (u8, u8)) -> CanFrame {
+fn bus_error_frame(code: u8, counters: Option<(u8, u8)>) -> CanFrame {
     const ERROR_PROTOCOL: u32 = 0x08;
     const ERROR_ACK: u32 = 0x20;
     const ERROR_BUS: u32 = 0x80;

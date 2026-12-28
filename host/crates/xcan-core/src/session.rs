@@ -1,8 +1,8 @@
 //! Background CAN capture, controller telemetry and confirmed transmission for CLI and UI clients.
 //!
 //! [`Session::open`] returns before opening the adapter. Drive [`Session::poll`] from the UI
-//! refresh loop, and poll tickets for operation results. Call [`Session::request_close`] from
-//! the UI and drop the session after it closes, or use [`Session::close`] on a shutdown thread.
+//! refresh loop, and poll tickets for operation results. Call [`Session::request_close`] and
+//! poll [`Session::try_close`] from the UI, or use [`Session::close`] on a shutdown thread.
 //!
 //! ```no_run
 //! use xcan_core::session::{Session, SessionConfig};
@@ -250,9 +250,8 @@ impl Session {
     }
 
     /// Schedule a job immediately, then at most once per period. Missed deadlines are skipped.
-    /// `None` repeats until stopped. A reported JCAN loss fails affected attempts, and the job
-    /// resumes after outstanding echoes drain. Finite jobs count only verified sends, so they
-    /// may make additional attempts after a JCAN loss. Other send failures end the job.
+    /// `None` repeats until stopped and can resume after a reported JCAN loss drains.
+    /// A finite job stops on an ambiguous loss so it cannot exceed its requested count.
     pub fn start_periodic(
         &mut self,
         frame: CanFrame,
@@ -328,6 +327,21 @@ impl Session {
     /// independent. An active recording drains after close and reports via `Recording::finished`.
     pub fn close(mut self) -> Result<()> {
         self.join()
+    }
+
+    /// Finish closing once the CAN worker has exited. Call after requesting close.
+    /// The recorder still signals flush completion through its own ticket.
+    pub fn try_close(&mut self) -> Option<Result<()>> {
+        self.worker
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+            .then(|| self.join())
+    }
+
+    /// Ask the worker to close without joining it. For callers abandoning a bounded wait.
+    pub fn close_detached(mut self) {
+        self.request_close();
+        self.worker.take();
     }
 
     fn join(&mut self) -> Result<()> {

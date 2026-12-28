@@ -11,6 +11,7 @@ use super::{
     COMMAND_CAPACITY, JobId, Operation, RecordingConfig, Reply, SessionConfig, SessionEvent,
     SessionState, Shared, Source,
 };
+use crate::backend::gs_usb_bus::send_timeout;
 use crate::capture::{CapturedFrame, matches_tx_echo};
 use crate::{BusStatus, CanBus, CanFrame, CanState, FrameDirection, Result, XcanError};
 
@@ -44,6 +45,7 @@ struct Job {
     next: Instant,
     remaining: Option<u64>,
     in_flight: u64,
+    blocked_since: Option<Instant>,
     confirmed: Arc<AtomicU64>,
     reply: Reply<()>,
 }
@@ -90,13 +92,14 @@ pub(super) struct Worker {
     closing: Arc<AtomicBool>,
     shared: Arc<Mutex<Shared>>,
     recorder: Option<Recorder>,
-    singles: VecDeque<(CanFrame, Reply<()>)>,
+    singles: VecDeque<(CanFrame, Instant, Reply<()>)>,
     jobs: Vec<Job>,
     prefer_job: bool,
     pending: VecDeque<Pending>,
     counted_tx_echoes: bool,
     discard_counted_echoes: bool,
     restart_required: bool,
+    backend_drops: u64,
     state: SessionState,
     status: BusStatus,
     host_epoch: SystemTime,
@@ -123,6 +126,7 @@ impl Worker {
             counted_tx_echoes: false,
             discard_counted_echoes: false,
             restart_required: false,
+            backend_drops: 0,
             state: SessionState::Opening,
             status: BusStatus::default(),
             host_epoch: SystemTime::now(),
@@ -248,7 +252,7 @@ impl Worker {
                 self.status.load = status.load;
                 self.status.device_rx_drops = status.device_rx_drops;
                 self.apply_status();
-                self.shared.lock().unwrap().totals.backend_drops = bus.receive_drops();
+                self.check_receive_loss(bus.receive_drops());
             }
             Err(error @ XcanError::Disconnected { .. }) => {
                 self.link_failure(Operation::ReadStatus, error);
@@ -266,11 +270,6 @@ impl Worker {
             Some(CanState::Stopped) if self.state != SessionState::Stopped => {
                 self.cancel_transmissions(|| XcanError::CanStopped);
                 self.set_state(SessionState::Stopped);
-            }
-            Some(CanState::ErrorActive | CanState::ErrorWarning | CanState::ErrorPassive)
-                if self.state == SessionState::BusOff =>
-            {
-                self.set_state(SessionState::Running);
             }
             _ => self.shared.lock().unwrap().bus = self.status,
         }
@@ -293,7 +292,8 @@ impl Worker {
         match command {
             Command::Send(frame, reply) => match self.can_submit() {
                 Ok(()) if self.singles.len() < COMMAND_CAPACITY => {
-                    self.singles.push_back((frame, reply));
+                    self.singles
+                        .push_back((frame, Instant::now() + ECHO_TIMEOUT, reply));
                 }
                 allowed => {
                     let _ = reply.send(allowed.and(Err(XcanError::SessionBusy)));
@@ -314,6 +314,7 @@ impl Worker {
                     next: Instant::now(),
                     remaining: count,
                     in_flight: 0,
+                    blocked_since: None,
                     confirmed,
                     reply,
                 }),
@@ -331,6 +332,7 @@ impl Worker {
                         job.frame = frame;
                         job.period = period;
                         job.next = Instant::now() + period;
+                        job.blocked_since = None;
                     });
                 let _ = reply.send(result);
             }
@@ -381,8 +383,10 @@ impl Worker {
     }
 
     fn receive(&mut self, bus: &mut dyn CanBus, timeout: Duration) {
-        match bus.recv(timeout) {
-            Ok(Some(frame)) => self.observe(frame, bus.receive_drops(), Instant::now()),
+        let result = bus.recv(timeout);
+        self.check_receive_loss(bus.receive_drops());
+        match result {
+            Ok(Some(frame)) => self.observe(frame, Instant::now()),
             Ok(None) => {}
             Err(error @ XcanError::Disconnected { .. }) => {
                 self.link_failure(Operation::Receive, error);
@@ -415,19 +419,35 @@ impl Worker {
         }
     }
 
-    fn observe(&mut self, frame: CanFrame, backend_drops: u64, now: Instant) {
+    fn check_receive_loss(&mut self, drops: u64) {
+        if drops == self.backend_drops {
+            return;
+        }
+        self.backend_drops = drops;
+        self.shared.lock().unwrap().totals.backend_drops = drops;
+        // A missing echo could shift attribution to an earlier identical frame.
+        if !self.pending.is_empty() && !self.restart_required {
+            self.restart_required = true;
+            self.cancel_transmissions(|| XcanError::TxUndrained);
+            self.event(Operation::Receive, XcanError::TxUndrained);
+        }
+    }
+
+    fn observe(&mut self, frame: CanFrame, now: Instant) {
         if frame.direction == FrameDirection::Error || frame.error {
             self.status = error_status(self.status, &frame);
             self.apply_status();
         } else if frame.direction == FrameDirection::TxEcho {
             self.expire(now);
-            self.observe_echo(frame, backend_drops, now);
+            if !self.restart_required {
+                self.observe_echo(frame, now);
+            }
             return;
         }
-        self.capture(frame, backend_drops, now);
+        self.capture(frame, now);
     }
 
-    fn observe_echo(&mut self, echo: CanFrame, backend_drops: u64, now: Instant) {
+    fn observe_echo(&mut self, echo: CanFrame, now: Instant) {
         if self.counted_tx_echoes {
             // JCAN synthesizes echoes from the front of its submission queue. A partial
             // count can be shifted by an earlier dropped frame, so publish only when
@@ -445,7 +465,7 @@ impl Worker {
                     return;
                 }
                 while let Some(pending) = self.pending.pop_front() {
-                    self.capture(pending.echo.unwrap(), backend_drops, now);
+                    self.capture(pending.echo.unwrap(), now);
                     if let Some(completion) = pending.completion {
                         self.complete(completion, Ok(()));
                     }
@@ -457,7 +477,7 @@ impl Worker {
             .position(|p| matches_tx_echo(&p.frame, &echo))
         {
             let pending = self.pending.remove(index).unwrap();
-            self.capture(echo, backend_drops, now);
+            self.capture(echo, now);
             if let Some(completion) = pending.completion {
                 self.complete(completion, Ok(()));
             }
@@ -476,7 +496,7 @@ impl Worker {
         self.event(Operation::Receive, XcanError::JcanTxDropped(count));
     }
 
-    fn capture(&mut self, frame: CanFrame, backend_drops: u64, now: Instant) {
+    fn capture(&mut self, frame: CanFrame, now: Instant) {
         let included = self.config.filter.matches(&frame);
         let captured = CapturedFrame {
             frame,
@@ -490,7 +510,6 @@ impl Worker {
         let mut shared = self.shared.lock().unwrap();
         shared.stats.record_at(&captured.frame, now);
         shared.totals.device_overflows += u64::from(captured.frame.overflow);
-        shared.totals.backend_drops = backend_drops;
         shared.totals.recording_drops += u64::from(record_dropped);
         if included {
             shared.frames.push(captured);
@@ -510,9 +529,17 @@ impl Worker {
             }
         }
         if expired {
-            for (_, reply) in self.singles.drain(..) {
+            for (_, _, reply) in self.singles.drain(..) {
                 let _ = reply.send(Err(XcanError::TxUndrained));
             }
+        }
+        while self
+            .singles
+            .front()
+            .is_some_and(|(_, deadline, _)| *deadline <= now)
+        {
+            let (_, _, reply) = self.singles.pop_front().unwrap();
+            self.complete(Completion::Single(reply), Err(send_timeout()));
         }
     }
 
@@ -539,7 +566,7 @@ impl Worker {
             .filter(|_| self.singles.is_empty() || self.prefer_job);
         let frame = if let Some(index) = due {
             &self.jobs[index].frame
-        } else if let Some((frame, _)) = self.singles.front() {
+        } else if let Some((frame, _, _)) = self.singles.front() {
             frame
         } else {
             return false;
@@ -548,24 +575,35 @@ impl Worker {
             .require_tx_confirmation()
             .and_then(|()| bus.try_send(frame));
         if matches!(result, Ok(false)) {
+            if let Some(index) = due {
+                let job = &mut self.jobs[index];
+                if job.remaining.is_some()
+                    && now.duration_since(*job.blocked_since.get_or_insert(now)) >= ECHO_TIMEOUT
+                {
+                    let id = job.id;
+                    job.in_flight += 1;
+                    self.complete(Completion::Periodic(id), Err(send_timeout()));
+                }
+            }
+            self.check_receive_loss(bus.receive_drops());
             return false;
         }
-        self.shared.lock().unwrap().totals.backend_drops = bus.receive_drops();
         let (frame, completion) = if let Some(index) = due {
             let job = &mut self.jobs[index];
             job.next += job.period;
             job.in_flight += 1;
+            job.blocked_since = None;
             self.prefer_job = false;
             (
                 result.is_ok().then(|| job.frame.clone()),
                 Completion::Periodic(job.id),
             )
         } else {
-            let (frame, reply) = self.singles.pop_front().unwrap();
+            let (frame, _, reply) = self.singles.pop_front().unwrap();
             self.prefer_job = true;
             (Some(frame), Completion::Single(reply))
         };
-        match result {
+        let submitted = match result {
             Ok(submitted) => {
                 self.pending.push_back(Pending {
                     frame: frame.unwrap(),
@@ -579,7 +617,9 @@ impl Worker {
                 self.send_failed(completion, error);
                 false
             }
-        }
+        };
+        self.check_receive_loss(bus.receive_drops());
+        submitted
     }
 
     fn send_failed(&mut self, completion: Completion, error: XcanError) {
@@ -625,9 +665,11 @@ impl Worker {
             Completion::Periodic(id) => {
                 if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
                     job.in_flight -= 1;
-                    let mut done = result
-                        .as_ref()
-                        .is_err_and(|error| !matches!(error, XcanError::JcanTxDropped(_)));
+                    // A count-only loss leaves the true number sent unknown. Retrying a
+                    // finite job could put more than its requested number on the wire.
+                    let mut done = result.as_ref().is_err_and(|error| {
+                        job.remaining.is_some() || !matches!(error, XcanError::JcanTxDropped(_))
+                    });
                     if result.is_ok() {
                         job.confirmed.fetch_add(1, Ordering::Relaxed);
                         if let Some(remaining) = &mut job.remaining {
@@ -653,7 +695,7 @@ impl Worker {
 
     fn cancel_transmissions(&mut self, error: impl Fn() -> XcanError) {
         self.fail_pending(&error);
-        for (_, reply) in self.singles.drain(..) {
+        for (_, _, reply) in self.singles.drain(..) {
             let _ = reply.send(Err(error()));
         }
         for job in self.jobs.drain(..) {

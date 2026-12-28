@@ -125,8 +125,8 @@ pub struct UsbChannel {
     /// Data sample point in permille, defaulting to the nominal sample point.
     pub data_sample_point: Option<u16>,
     pub listen_only: bool,
-    /// Switch the built-in JCAN terminator. X-CAN termination is set on the device.
-    pub jcan_termination: bool,
+    /// Change the JCAN terminator only when explicitly requested.
+    pub jcan_termination: Option<bool>,
 }
 
 impl Default for UsbChannel {
@@ -137,7 +137,7 @@ impl Default for UsbChannel {
             sample_point: 875,
             data_sample_point: None,
             listen_only: false,
-            jcan_termination: false,
+            jcan_termination: None,
         }
     }
 }
@@ -195,7 +195,7 @@ impl UsbChannel {
             }
             Source::Jcan(serial) => {
                 let config = self.timing(false)?;
-                Ok(Box::new(discovery.open_jcan(
+                Ok(Box::new(NusbDiscovery::open_jcan_with_termination(
                     serial,
                     config,
                     self.jcan_termination,

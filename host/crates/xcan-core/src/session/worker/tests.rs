@@ -44,7 +44,6 @@ impl Bus {
                     direction: FrameDirection::TxEcho,
                     ..frame.clone()
                 },
-                0,
                 now,
             );
         }
@@ -142,7 +141,6 @@ fn identical_in_flight_echoes_resolve_oldest_and_unmatched_echo_resolves_nothing
             direction: FrameDirection::TxEcho,
             ..parse_frame("124#00").unwrap()
         },
-        0,
         now,
     );
     assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
@@ -156,7 +154,7 @@ fn identical_in_flight_echoes_resolve_oldest_and_unmatched_echo_resolves_nothing
 }
 
 #[test]
-fn jcan_loss_invalidates_partial_count_and_periodic_job_resumes_after_drain() {
+fn jcan_loss_invalidates_partial_count_and_ends_finite_job_without_retries() {
     let mut bus = Bus {
         counted: true,
         ..Bus::default()
@@ -183,15 +181,20 @@ fn jcan_loss_invalidates_partial_count_and_periodic_job_resumes_after_drain() {
         Ok(Err(XcanError::JcanTxDropped(1)))
     ));
     assert_eq!(confirmed.load(Ordering::Relaxed), 0);
-    assert!(finished.poll().is_none());
+    assert!(matches!(
+        finished.poll(),
+        Some(Err(XcanError::JcanTxDropped(1)))
+    ));
     assert!(!worker.dispatch(&mut bus, next));
     bus.report(&mut worker, 1, next);
     bus.reported += 1; // The adapter truncates its unreported queue by the loss count.
     assert_eq!(worker.shared.lock().unwrap().stats.tx_count(), 0);
+    assert!(!worker.dispatch(&mut bus, next));
+    let new = single(&mut worker, &mut bus, "123#00");
     assert!(worker.dispatch(&mut bus, next));
     bus.report_all(&mut worker, next);
-    finished.poll().unwrap().unwrap();
-    assert_eq!(confirmed.load(Ordering::Relaxed), 1);
+    new.try_recv().unwrap().unwrap();
+    assert_eq!(confirmed.load(Ordering::Relaxed), 0);
     let shared = worker.shared.lock().unwrap();
     assert_eq!(shared.totals.tx_failures, 3);
     assert_eq!(shared.totals.jcan_tx_dropped, 1);
@@ -207,7 +210,7 @@ fn bus_off_resolves_every_pending_ticket_and_late_echoes_do_not_resolve_again() 
     let now = Instant::now();
     assert!(worker.dispatch(&mut bus, now));
     assert!(worker.dispatch(&mut bus, now));
-    worker.observe(parse_frame("20000240#000000000000FF11").unwrap(), 0, now);
+    worker.observe(parse_frame("20000240#000000000000FF11").unwrap(), now);
     for done in [first, second] {
         assert!(matches!(done.try_recv(), Ok(Err(XcanError::BusOff))));
         assert!(matches!(done.try_recv(), Err(TryRecvError::Disconnected)));
@@ -215,6 +218,47 @@ fn bus_off_resolves_every_pending_ticket_and_late_echoes_do_not_resolve_again() 
     bus.report_all(&mut worker, now);
     assert_eq!(worker.state, SessionState::BusOff);
     assert_eq!(worker.shared.lock().unwrap().totals.tx_failures, 2);
+}
+
+#[test]
+fn receive_loss_quarantines_identical_echoes() {
+    let mut bus = Bus::default();
+    let mut worker = worker(&bus);
+    let first = single(&mut worker, &mut bus, "123#00");
+    let second = single(&mut worker, &mut bus, "123#00");
+    let now = Instant::now();
+    assert!(worker.dispatch(&mut bus, now));
+    assert!(worker.dispatch(&mut bus, now));
+    worker.check_receive_loss(1);
+    bus.reported = 1;
+    bus.report_all(&mut worker, now);
+    for done in [first, second] {
+        assert!(matches!(done.try_recv(), Ok(Err(XcanError::TxUndrained))));
+        assert!(matches!(done.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+    assert_eq!(worker.shared.lock().unwrap().stats.tx_count(), 0);
+}
+
+#[test]
+fn permanent_backpressure_times_out_unsent_single_and_finite_job() {
+    let mut bus = Bus {
+        blocked: true,
+        ..Bus::default()
+    };
+    let mut worker = worker(&bus);
+    let single = single(&mut worker, &mut bus, "123#00");
+    let (mut job, confirmed) = schedule(&mut worker, &mut bus, JobId(0), "124#00", 1);
+    let start = Instant::now();
+    assert!(!worker.dispatch(&mut bus, start));
+    assert!(!worker.dispatch(&mut bus, start + ECHO_TIMEOUT));
+    assert!(matches!(
+        single.try_recv(),
+        Ok(Err(XcanError::Timeout { .. }))
+    ));
+    assert!(!worker.dispatch(&mut bus, start + ECHO_TIMEOUT + ECHO_TIMEOUT));
+    assert!(matches!(job.poll(), Some(Err(XcanError::Timeout { .. }))));
+    assert_eq!(confirmed.load(Ordering::Relaxed), 0);
+    assert_eq!(bus.sent, []);
 }
 
 #[test]

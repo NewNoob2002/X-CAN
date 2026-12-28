@@ -7,7 +7,7 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use socketcan::{
-    CanAnyFrame, CanCtrlMode, CanDataFrame, CanErrorFrame, CanFdFrame, CanFdSocket, CanInterface,
+    CanAnyFrame, CanDataFrame, CanErrorFrame, CanFdFrame, CanFdSocket, CanInterface,
     CanRemoteFrame, EmbeddedFrame, ExtendedId, Frame, Id, Socket, SocketOptions, StandardId,
     id::{ERR_MASK_ALL, FdFlags},
 };
@@ -162,20 +162,9 @@ impl CanBus for SocketCanBus {
     }
 
     fn require_tx_confirmation(&mut self) -> Result<()> {
-        // MSG_CONFIRM can be a software echo. gs_usb provides driver echo, but can
-        // also echo failed one-shot sends, and controller loopback stays off the wire.
-        let modes = self.interface.ctrlmodes().map_err(io::Error::other)?;
-        if !self.gs_usb
-            || modes.is_none_or(|m| {
-                m.has_mode(CanCtrlMode::OneShot)
-                    || m.has_mode(CanCtrlMode::Loopback)
-                    || m.has_mode(CanCtrlMode::ListenOnly)
-            })
-        {
-            return Err(XcanError::TxConfirmationUnavailable);
-        }
-        self.socket()?.set_recv_own_msgs(true)?;
-        Ok(())
+        // MSG_CONFIRM can be a software echo. Even with gs_usb, the driver fills the
+        // echo from the original skb, hiding the empty USB response to a rejected frame.
+        Err(XcanError::TxConfirmationUnavailable)
     }
 }
 

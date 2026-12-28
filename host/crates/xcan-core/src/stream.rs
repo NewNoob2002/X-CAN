@@ -162,7 +162,8 @@ pub struct IdStats {
     pub last_data: Option<Vec<u8>>,
     pub last_timestamp_us: Option<u32>,
     pub last_frame: CanFrame,
-    /// Time between the two most recent host observations of this ID.
+    /// Time between the two most recent frames of this ID, using device timing when available.
+    /// Count-only transmit receipts have no individual frame time.
     pub period: Option<Duration>,
     pub changed_bytes: u64,
     observed_at: Instant,
@@ -258,7 +259,18 @@ impl StreamStats {
         let entry = match self.by_id.entry((frame.id, frame.extended)) {
             std::collections::hash_map::Entry::Occupied(entry) => {
                 let entry = entry.into_mut();
-                entry.period = Some(observed_at.saturating_duration_since(entry.observed_at));
+                let elapsed = observed_at.saturating_duration_since(entry.observed_at);
+                entry.period = match (entry.last_timestamp_us, frame.timestamp_us) {
+                    (Some(prev), Some(now)) if elapsed.as_micros() <= u128::from(u32::MAX) => {
+                        Some(Duration::from_micros(u64::from(now.wrapping_sub(prev))))
+                    }
+                    _ if entry.last_frame.direction == FrameDirection::TxEcho
+                        || frame.direction == FrameDirection::TxEcho =>
+                    {
+                        None
+                    }
+                    _ => Some(elapsed),
+                };
                 entry.last_frame.data.clone_from(&frame.data);
                 let data = std::mem::take(&mut entry.last_frame.data);
                 entry.last_frame = CanFrame { data, ..*frame };
@@ -336,6 +348,39 @@ impl StreamStats {
         self.untracked_frames = 0;
         self.by_id.clear();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn measures_device_period_across_wrap_and_marks_counted_echo_time_unknown() {
+    let frame = crate::capture::parse_frame("123#00").unwrap();
+    let mut stats = StreamStats::new();
+    let host = Instant::now();
+    stats.record_at(
+        &CanFrame {
+            timestamp_us: Some(u32::MAX - 4),
+            ..frame.clone()
+        },
+        host,
+    );
+    stats.record_at(
+        &CanFrame {
+            timestamp_us: Some(5),
+            ..frame.clone()
+        },
+        host + Duration::from_millis(2),
+    );
+    assert_eq!(
+        stats.id_stats(0x123, false).unwrap().period,
+        Some(Duration::from_micros(10))
+    );
+    let echo = CanFrame {
+        direction: FrameDirection::TxEcho,
+        ..frame
+    };
+    stats.record_at(&echo, host + Duration::from_millis(100));
+    stats.record_at(&echo, host + Duration::from_millis(100));
+    assert_eq!(stats.id_stats(0x123, false).unwrap().period, None);
 }
 
 fn is_error(frame: &CanFrame) -> bool {

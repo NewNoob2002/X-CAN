@@ -204,6 +204,14 @@ impl NusbDiscovery {
         config: CanChannelConfig,
         termination: bool,
     ) -> Result<NusbJcanBus> {
+        Self::open_jcan_with_termination(serial, config, Some(termination))
+    }
+
+    pub(crate) fn open_jcan_with_termination(
+        serial: &str,
+        config: CanChannelConfig,
+        termination: Option<bool>,
+    ) -> Result<NusbJcanBus> {
         let (_, info) = Self::enumerate_jcan()?
             .find(|(candidate, _)| candidate.eq_ignore_ascii_case(serial))
             .ok_or_else(|| XcanError::NotFound(format!("JCAN serial {serial}")))?;
@@ -221,7 +229,7 @@ impl NusbDiscovery {
         )?;
         let events =
             NusbBulkTransport::open(&interface, jcan_ids::EP_EVENT_IN, jcan_ids::EP_EVENT_OUT)?;
-        JcanBus::start(command, events, config, termination)
+        JcanBus::start_with_termination(command, events, config, termination)
     }
 }
 

@@ -449,6 +449,19 @@ fn try_send_yields_at_full_queue_and_resumes_after_a_report() {
 }
 
 #[test]
+fn try_send_does_not_fill_the_physical_queue_while_a_peer_is_active() {
+    let fake = Fake::new();
+    let mut bus = fake.open(CanModeFlags::default()).unwrap();
+    fake.device().acknowledge = false;
+    assert!(bus.try_send(&frame(1, &[])).unwrap());
+    fake.device().events.push_back(hex(CLASSIC));
+    assert!(!bus.try_send(&frame(2, &[])).unwrap());
+    assert_eq!(fake.device().sent.len(), 1);
+    fake.device().events.push_back(hex(ONE_DONE));
+    assert!(bus.try_send(&frame(2, &[])).unwrap());
+}
+
+#[test]
 fn recent_peer_traffic_requires_an_empty_estimate_beyond_three_in_flight() {
     for peer_traffic in [false, true] {
         let fake = Fake::new();
@@ -535,7 +548,8 @@ fn reports_bus_errors_only_on_request() {
         let report = bus.recv(Duration::ZERO).unwrap();
         assert_eq!(report.is_some(), berr_reporting);
         if let Some(report) = report {
-            assert_eq!((report.id, report.data[2]), (0x288, 0x04));
+            assert_eq!((report.id, report.data[2]), (0x88, 0x04));
+            assert_eq!(bus.status().unwrap().tx_errors, None);
         }
     }
 }
