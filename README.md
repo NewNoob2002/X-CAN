@@ -36,7 +36,7 @@ sudo modprobe gs_usb
 echo 1209 0001 | sudo tee /sys/bus/usb/drivers/gs_usb/new_id
 ```
 
-Windows 按 MS OS 2.0 描述符自动使用 WinUSB（未实测）。
+Windows 按 MS OS 2.0 描述符自动使用 WinUSB（已在 Windows 11 实测）。
 
 ## 升级固件
 

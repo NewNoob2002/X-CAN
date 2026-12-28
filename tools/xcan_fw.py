@@ -64,14 +64,17 @@ class DriverNotReady(ToolError):
 
 @contextmanager
 def usb_errors(operation):
+    not_ready = (f"{operation}：USB 驱动未就绪，请稍后重试；"
+                 "Windows 上请在设备管理器确认设备使用 WinUSB 驱动。")
     try:
         yield
     except NotImplementedError:
         # pyusb 把 libusb 的 NOT_SUPPORTED 转成此异常，Windows 上表示接口还没绑定 WinUSB。
-        raise DriverNotReady(f"{operation}：USB 驱动未就绪，请稍后重试；"
-                             "Windows 上请在设备管理器确认设备使用 WinUSB 驱动。") from None
+        raise DriverNotReady(not_ready) from None
     except OSError as error:
         backend_code = getattr(error, "backend_error_code", None)
+        if backend_code == -5:  # NOT_FOUND：设备已枚举，但接口的 WinUSB 还打不开。
+            raise DriverNotReady(not_ready) from None
         if backend_code == -7 or error.errno == errno.ETIMEDOUT:
             raise TransferTimeout(f"{operation}：USB 传输超时，请检查连接后重试。") from None
         if backend_code == -4 or error.errno in (errno.ENODEV, getattr(errno, "ESHUTDOWN", errno.ENODEV)):

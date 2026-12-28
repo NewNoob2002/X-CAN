@@ -447,13 +447,17 @@ class UsbBackendTests(unittest.TestCase):
             claims.append(number)
             if len(claims) == 1:
                 raise NotImplementedError
+            if len(claims) == 2:
+                error = OSError(errno.ENOENT, "Entity not found")
+                error.backend_error_code = -5
+                raise error
 
         self.windows(claim)
         boot = SimpleNamespace(pid=2, serial=UID, initial_idle=lambda: None, operate=lambda *_: None)
         with patch.object(xcan_fw, "time", Clock()):
             app = xcan_fw.switch_mode(self.make_bus(get_langids), boot, 1)
         self.assertEqual((app.pid, app.serial), (1, UID))
-        self.assertEqual((len(opens), claims), (3, [1, 1]))
+        self.assertEqual((len(opens), claims), (4, [1, 1, 1]))
 
 
 class VersionTests(unittest.TestCase):
