@@ -360,7 +360,7 @@ check_lock (uint32_t now_ms, bool b_can_running)
     for (;;)
     {
         unsigned int reason;
-        if (!b_can_running && (LOCK_LINK_DOWN != (gate & (GATE_PHASE | GATE_REASON))))
+        if (!b_can_running && (PHASE_LOCKED != (gate & GATE_PHASE)))
         {
             reason = LOCK_LINK_DOWN;
         }

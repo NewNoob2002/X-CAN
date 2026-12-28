@@ -480,6 +480,22 @@ test_timeout_cancels_pending_start (void)
 }
 
 void
+test_poll_with_can_stopped_preserves_power_on_and_host_lock_reasons (void)
+{
+    inject_policy_poll(10U, false, 0U);
+    expect_status(10U, 0U, 0U, 0U, 0U);
+
+    unlock_for(1U, 20U);
+    host_lock(25U);
+    expect_abort();
+    inject_policy_poll(30U, true, BIT_TIME_NS);
+    expect_status(30U, 0U, 1U, 0U, 0U);
+
+    inject_policy_poll(40U, false, 0U);
+    expect_status(40U, 0U, 1U, 0U, 0U);
+}
+
+void
 test_poll_with_can_stopped_cancels_pending_start_and_does_not_repeat_abort (void)
 {
     unlock_for(1U, 0U);
