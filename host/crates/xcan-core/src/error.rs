@@ -14,7 +14,7 @@ pub enum XcanError {
     #[error("multiple devices found; specify serial number: {0}")]
     AmbiguousDevice(String),
 
-    #[error("USB device disconnected during {operation}")]
+    #[error("device disconnected during {operation}")]
     Disconnected { operation: String },
 
     #[error("USB transfer timed out during {operation}")]
@@ -49,6 +49,42 @@ pub enum XcanError {
 
     #[error("CAN channel is stopped")]
     CanStopped,
+
+    #[error("CAN controller is bus-off")]
+    BusOff,
+
+    #[error("CAN transmission confirmation is unavailable on this channel")]
+    TxConfirmationUnavailable,
+
+    #[error("CAN adapter rejected the submitted frame")]
+    TxRejected,
+
+    #[error("timed out waiting for CAN transmission confirmation")]
+    TxUnconfirmed,
+
+    #[error("a previous CAN transmission is still unconfirmed; restart the channel to clear it")]
+    TxUndrained,
+
+    #[error("CAN session is busy")]
+    SessionBusy,
+
+    #[error("CAN session operation was cancelled")]
+    SessionCancelled,
+
+    #[error("could not stop CAN session: {0}")]
+    SessionStop(String),
+
+    #[error("multiple CAN sources found; specify a source: {0}")]
+    AmbiguousSource(String),
+
+    #[error("periodic CAN job not found")]
+    JobNotFound,
+
+    #[error("a CAN recording is already active or flushing")]
+    RecordingActive,
+
+    #[error("CAN recording failed: {0}")]
+    Recording(#[source] std::io::Error),
 
     #[error("fault injection cancelled")]
     InjectionCancelled,

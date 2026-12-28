@@ -6005,6 +6005,7 @@ name = "xcan-core"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "libc",
  "nusb",
  "rust_decimal",
  "sha2",

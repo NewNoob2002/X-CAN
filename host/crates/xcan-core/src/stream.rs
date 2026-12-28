@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque, vec_deque};
 use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 
 use crate::error::{Result, XcanError};
 use crate::protocol::gs_usb::{CAN_EFF_MASK, CAN_SFF_MASK};
@@ -11,15 +12,15 @@ use crate::types::{CanFrame, FrameDirection};
 pub const CSV_HEADER: &str =
     "timestamp_us,direction,id,extended,rtr,error,fd,brs,esi,overflow,data";
 
-/// Fixed-capacity ring buffer of [`CanFrame`]s that drops the oldest frame when full.
+/// Fixed-capacity ring buffer that drops the oldest frame when full.
 #[derive(Debug, Clone)]
-pub struct FrameRing {
-    frames: VecDeque<CanFrame>,
+pub struct FrameRing<T = CanFrame> {
+    frames: VecDeque<T>,
     capacity: usize,
     dropped: u64,
 }
 
-impl FrameRing {
+impl<T> FrameRing<T> {
     /// Create a ring buffer that retains at most `capacity` frames.
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -30,7 +31,7 @@ impl FrameRing {
     }
 
     /// Push a frame, evicting the oldest frame and incrementing [`Self::dropped`] if full.
-    pub fn push(&mut self, frame: CanFrame) {
+    pub fn push(&mut self, frame: T) {
         if self.capacity == 0 {
             self.dropped = self.dropped.saturating_add(1);
             return;
@@ -43,8 +44,18 @@ impl FrameRing {
     }
 
     /// Iterate over retained frames from oldest to newest.
-    pub fn iter(&self) -> vec_deque::Iter<'_, CanFrame> {
+    pub fn iter(&self) -> vec_deque::Iter<'_, T> {
         self.frames.iter()
+    }
+
+    /// Remove the oldest retained frame.
+    pub fn pop_front(&mut self) -> Option<T> {
+        self.frames.pop_front()
+    }
+
+    /// Drain retained frames in arrival order, keeping the allocated capacity.
+    pub fn drain(&mut self) -> vec_deque::Drain<'_, T> {
+        self.frames.drain(..)
     }
 
     /// Current number of retained frames.
@@ -73,9 +84,9 @@ impl FrameRing {
     }
 }
 
-impl<'a> IntoIterator for &'a FrameRing {
-    type Item = &'a CanFrame;
-    type IntoIter = vec_deque::Iter<'a, CanFrame>;
+impl<'a, T> IntoIterator for &'a FrameRing<T> {
+    type Item = &'a T;
+    type IntoIter = vec_deque::Iter<'a, T>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -150,21 +161,51 @@ pub struct IdStats {
     /// Payload of the last data frame, or `None` if only remote frames were seen.
     pub last_data: Option<Vec<u8>>,
     pub last_timestamp_us: Option<u32>,
+    pub last_frame: CanFrame,
+    /// Time between the two most recent host observations of this ID.
+    pub period: Option<Duration>,
+    pub changed_bytes: u64,
+    observed_at: Instant,
 }
 
 /// Live stream counters and per-ID last-payload tracker for TUI/GUI diff highlighting.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StreamStats {
     rx_count: u64,
     tx_count: u64,
     err_count: u64,
     by_id: HashMap<(u32, bool), IdStats>,
+    id_capacity: usize,
+    untracked_frames: u64,
+}
+
+impl Default for StreamStats {
+    fn default() -> Self {
+        Self::with_id_capacity(usize::MAX)
+    }
 }
 
 impl StreamStats {
     /// Create empty stream statistics.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Limit the number of distinct IDs tracked, retaining existing IDs when the table fills.
+    pub fn with_id_capacity(id_capacity: usize) -> Self {
+        Self {
+            rx_count: 0,
+            tx_count: 0,
+            err_count: 0,
+            by_id: HashMap::new(),
+            id_capacity,
+            untracked_frames: 0,
+        }
+    }
+
+    /// Frames counted in totals whose ID could not be added to the table.
+    pub const fn untracked_frames(&self) -> u64 {
+        self.untracked_frames
     }
 
     /// Compute a 64-bit byte-change bitmask comparing `frame.data` against the last
@@ -197,6 +238,10 @@ impl StreamStats {
     /// Record a frame into totals and per-ID history, returning the changed-bytes mask
     /// relative to the previous payload for that ID. Error frames only count towards totals.
     pub fn record(&mut self, frame: &CanFrame) -> u64 {
+        self.record_at(frame, Instant::now())
+    }
+
+    pub(crate) fn record_at(&mut self, frame: &CanFrame, observed_at: Instant) -> u64 {
         if is_error(frame) {
             self.err_count = self.err_count.saturating_add(1);
             return 0;
@@ -209,15 +254,33 @@ impl StreamStats {
 
         let mask = self.changed_bytes_mask(frame);
 
-        let entry = self
-            .by_id
-            .entry((frame.id, frame.extended))
-            .or_insert_with(|| IdStats {
+        let at_capacity = self.by_id.len() >= self.id_capacity;
+        let entry = match self.by_id.entry((frame.id, frame.extended)) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let entry = entry.into_mut();
+                entry.period = Some(observed_at.saturating_duration_since(entry.observed_at));
+                entry.last_frame.data.clone_from(&frame.data);
+                let data = std::mem::take(&mut entry.last_frame.data);
+                entry.last_frame = CanFrame { data, ..*frame };
+                entry
+            }
+            std::collections::hash_map::Entry::Vacant(_) if at_capacity => {
+                self.untracked_frames = self.untracked_frames.saturating_add(1);
+                return mask;
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(IdStats {
                 count: 0,
                 last_data: None,
                 last_timestamp_us: None,
-            });
+                last_frame: frame.clone(),
+                period: None,
+                changed_bytes: 0,
+                observed_at,
+            }),
+        };
         entry.count = entry.count.saturating_add(1);
+        entry.observed_at = observed_at;
+        entry.changed_bytes = mask;
         if !frame.rtr {
             let last_data = entry.last_data.get_or_insert_default();
             last_data.clear();
@@ -270,6 +333,7 @@ impl StreamStats {
         self.rx_count = 0;
         self.tx_count = 0;
         self.err_count = 0;
+        self.untracked_frames = 0;
         self.by_id.clear();
     }
 }
@@ -297,7 +361,7 @@ fn parse_direction(s: &str) -> Result<FrameDirection> {
     }
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         let _ = write!(&mut out, "{b:02X}");
@@ -305,7 +369,7 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_hex(s: &str) -> Result<Vec<u8>> {
+pub(crate) fn decode_hex(s: &str) -> Result<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return Err(XcanError::InvalidArgument(format!(
             "hex payload '{s}' must have an even number of digits"
@@ -321,7 +385,7 @@ fn decode_hex(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn hex_nibble(b: u8) -> Result<u8> {
+pub(crate) fn hex_nibble(b: u8) -> Result<u8> {
     match b {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
@@ -342,7 +406,7 @@ fn parse_bool_field(s: &str, field: &str) -> Result<bool> {
     }
 }
 
-fn validate_parsed_frame(frame: &CanFrame) -> Result<()> {
+pub(crate) fn validate_parsed_frame(frame: &CanFrame) -> Result<()> {
     let max_id = if frame.extended || frame.error {
         CAN_EFF_MASK
     } else {

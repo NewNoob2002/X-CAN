@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use crate::backend::gs_usb_bus::{BACKLOG_CAPACITY, ERROR_BUS_OFF, send_timeout};
 use crate::error::{Result, XcanError};
 use crate::protocol::jcan::{self, Event, TX_QUEUE_LEN};
+use crate::stream::FrameRing;
 use crate::transport::{BulkTransport, CanBus};
-use crate::types::{CanChannelConfig, CanFrame, CanState, FrameDirection};
+use crate::types::{BusLoad, BusStatus, CanChannelConfig, CanFrame, CanState, FrameDirection};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
 /// Full USB packets, longer than any response or event message seen.
@@ -43,6 +44,8 @@ pub struct JcanBus<B: BulkTransport> {
     state: CanState,
     /// Transmit and receive error counters.
     counters: (u8, u8),
+    counters_reported: bool,
+    load: Option<(u16, Instant)>,
     /// Frames accepted by the device but not yet reported as sent.
     in_flight: VecDeque<CanFrame>,
     /// Estimated time at which each queued frame has left the device.
@@ -52,7 +55,7 @@ pub struct JcanBus<B: BulkTransport> {
     last_other_traffic: Option<Instant>,
     /// A bus error was seen since the last report of sent frames.
     disturbed: bool,
-    backlog: VecDeque<CanFrame>,
+    backlog: FrameRing,
 }
 
 impl<B: BulkTransport> JcanBus<B> {
@@ -75,13 +78,15 @@ impl<B: BulkTransport> JcanBus<B> {
             running: false,
             state: CanState::Stopped,
             counters: (0, 0),
+            counters_reported: false,
+            load: None,
             in_flight: VecDeque::new(),
             drains_at: VecDeque::new(),
             last_sent: None,
             last_done: None,
             last_other_traffic: None,
             disturbed: false,
-            backlog: VecDeque::new(),
+            backlog: FrameRing::new(BACKLOG_CAPACITY),
         };
         // Responses to a previous program would be taken for ours.
         drain(&bus.command)?;
@@ -142,6 +147,11 @@ impl<B: BulkTransport> JcanBus<B> {
             if let Some(reply) = jcan::decode_response(&buffer[..length], module, command)? {
                 return Ok(reply.to_vec());
             }
+            if Instant::now() >= deadline {
+                return Err(XcanError::Timeout {
+                    operation: "waiting for a JCAN response".into(),
+                });
+            }
         }
     }
 
@@ -171,16 +181,6 @@ impl<B: BulkTransport> JcanBus<B> {
         Err(io::Error::new(io::ErrorKind::NotConnected, "JCAN bus is stopped").into())
     }
 
-    fn deliver(&mut self, frame: CanFrame) {
-        self.backlog.push_back(frame);
-        if self.backlog.len() > BACKLOG_CAPACITY {
-            self.backlog.pop_front();
-            if let Some(oldest) = self.backlog.front_mut() {
-                oldest.overflow = true;
-            }
-        }
-    }
-
     /// Process one transfer from the event endpoint. Returns whether there was one.
     fn pump(&mut self, timeout: Duration) -> Result<bool> {
         let mut buffer = [0; BUFFER_LEN];
@@ -204,26 +204,29 @@ impl<B: BulkTransport> JcanBus<B> {
                 for drains_at in &mut self.drains_at {
                     *drains_at += busy;
                 }
-                self.deliver(frame);
+                self.backlog.push(frame);
             }
             Event::TxDone(count) => {
                 self.last_done = Some(Instant::now());
                 self.disturbed = false;
                 let count = usize::from(count).min(self.in_flight.len());
-                for frame in self.in_flight.drain(..count).collect::<Vec<_>>() {
-                    self.deliver(CanFrame {
+                for frame in self.in_flight.drain(..count) {
+                    self.backlog.push(CanFrame {
                         direction: FrameDirection::TxEcho,
                         ..frame
                     });
                 }
             }
-            Event::Counters { tx, rx } => self.counters = (tx, rx),
+            Event::Counters { tx, rx } => {
+                self.counters = (tx, rx);
+                self.counters_reported = true;
+            }
             Event::BusError(code) => {
                 // Code 0 says that a frame went through again.
                 if code != 0 {
                     self.disturbed = true;
                     if self.config.modes.berr_reporting {
-                        self.deliver(bus_error_frame(code, self.counters));
+                        self.backlog.push(bus_error_frame(code, self.counters));
                     }
                 }
             }
@@ -236,9 +239,11 @@ impl<B: BulkTransport> JcanBus<B> {
                     _ if status & jcan::STATUS_WARNING != 0 => CanState::ErrorWarning,
                     _ => CanState::ErrorActive,
                 };
-                self.deliver(state_frame(self.state, self.counters));
+                self.backlog.push(state_frame(self.state, self.counters));
             }
-            Event::Stats { .. } => {}
+            Event::Stats { load, .. } => {
+                self.load = (load <= 10_000).then(|| (load, Instant::now()));
+            }
         }
     }
 
@@ -298,7 +303,11 @@ impl<B: BulkTransport> CanBus for JcanBus<B> {
         let mut wait = Duration::ZERO;
         loop {
             // The estimate needs every report that has arrived.
-            while self.pump(std::mem::take(&mut wait))? {}
+            while self.pump(std::mem::take(&mut wait))? {
+                if Instant::now() >= deadline {
+                    return Err(send_timeout());
+                }
+            }
             if self.state == CanState::BusOff {
                 return Err(io::Error::new(
                     io::ErrorKind::NetworkDown,
@@ -335,6 +344,9 @@ impl<B: BulkTransport> CanBus for JcanBus<B> {
                 self.check_dropped()?;
                 return Ok(None);
             }
+            if start.elapsed() >= timeout {
+                return Ok(self.backlog.pop_front());
+            }
         }
     }
 
@@ -342,6 +354,8 @@ impl<B: BulkTransport> CanBus for JcanBus<B> {
         self.running = false;
         self.state = CanState::Stopped;
         self.counters = (0, 0);
+        self.counters_reported = false;
+        self.load = None;
         self.in_flight.clear();
         self.drains_at.clear();
         self.last_sent = None;
@@ -350,6 +364,27 @@ impl<B: BulkTransport> CanBus for JcanBus<B> {
         self.disturbed = false;
         self.backlog.clear();
         self.execute(jcan::MODULE_CAN, jcan::CAN_STOP, &[])
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        Self::restart(self)
+    }
+
+    fn status(&mut self) -> Result<BusStatus> {
+        Ok(BusStatus {
+            state: Some(self.state),
+            tx_errors: self.counters_reported.then_some(u32::from(self.counters.0)),
+            rx_errors: self.counters_reported.then_some(u32::from(self.counters.1)),
+            device_rx_drops: None,
+            load: self
+                .load
+                .filter(|(_, at)| at.elapsed() < Duration::from_secs(2))
+                .map(|(value, _)| BusLoad::DeviceReported(value)),
+        })
+    }
+
+    fn receive_drops(&self) -> u64 {
+        self.backlog.dropped()
     }
 }
 
