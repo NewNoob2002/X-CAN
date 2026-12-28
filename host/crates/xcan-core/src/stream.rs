@@ -147,7 +147,8 @@ impl FrameFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdStats {
     pub count: u64,
-    pub last_data: Vec<u8>,
+    /// Payload of the last data frame, or `None` if only remote frames were seen.
+    pub last_data: Option<Vec<u8>>,
     pub last_timestamp_us: Option<u32>,
 }
 
@@ -170,19 +171,23 @@ impl StreamStats {
     /// recorded payload for the same `(id, extended)` pair.
     ///
     /// Bit `i` (`1u64 << i`) is set when byte `i` differs from the previous frame or
-    /// extends past the previous frame's length. Returns `0` for the first frame of an ID
-    /// and for error frames, whose `id` holds error class bits rather than an arbitration ID.
+    /// extends past the previous frame's length. Returns `0` for the first data frame of
+    /// an ID, for remote frames, which carry no payload, and for error frames, whose `id` holds
+    /// error class bits rather than an arbitration ID.
     pub fn changed_bytes_mask(&self, frame: &CanFrame) -> u64 {
-        if is_error(frame) {
+        if is_error(frame) || frame.rtr {
             return 0;
         }
-        let Some(prev) = self.by_id.get(&(frame.id, frame.extended)) else {
+        let Some(last_data) = self
+            .id_stats(frame.id, frame.extended)
+            .and_then(|stats| stats.last_data.as_ref())
+        else {
             return 0;
         };
 
         let mut mask = 0u64;
         for (idx, &byte) in frame.data.iter().take(64).enumerate() {
-            if prev.last_data.get(idx).copied() != Some(byte) {
+            if last_data.get(idx).copied() != Some(byte) {
                 mask |= 1u64 << idx;
             }
         }
@@ -209,12 +214,15 @@ impl StreamStats {
             .entry((frame.id, frame.extended))
             .or_insert_with(|| IdStats {
                 count: 0,
-                last_data: Vec::new(),
+                last_data: None,
                 last_timestamp_us: None,
             });
         entry.count = entry.count.saturating_add(1);
-        entry.last_data.clear();
-        entry.last_data.extend_from_slice(&frame.data);
+        if !frame.rtr {
+            let last_data = entry.last_data.get_or_insert_default();
+            last_data.clear();
+            last_data.extend_from_slice(&frame.data);
+        }
         entry.last_timestamp_us = frame.timestamp_us;
 
         mask

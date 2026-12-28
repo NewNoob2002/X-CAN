@@ -1625,3 +1625,32 @@ fn stream_stats_keep_error_frames_out_of_id_history() {
     assert_eq!(stats.id_count(0x004, false), 2);
     assert_eq!((stats.rx_count(), stats.err_count()), (2, 1));
 }
+
+#[test]
+fn stream_stats_ignore_remote_frame_payloads() {
+    let data = CanFrame {
+        id: 0x004,
+        extended: false,
+        rtr: false,
+        error: false,
+        fd: false,
+        brs: false,
+        esi: false,
+        overflow: false,
+        direction: FrameDirection::Rx,
+        timestamp_us: None,
+        data: vec![1; 8],
+    };
+    let remote = CanFrame {
+        rtr: true,
+        data: vec![0; 8],
+        ..data.clone()
+    };
+
+    // A remote request before the first data frame, and one between equal data frames.
+    let mut stats = StreamStats::new();
+    for frame in [&remote, &data, &remote, &data] {
+        assert_eq!(stats.record(frame), 0);
+    }
+    assert_eq!(stats.id_count(0x004, false), 4);
+}
