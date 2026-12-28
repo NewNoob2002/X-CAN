@@ -168,3 +168,17 @@ target_compile_options(can_diag PRIVATE -Wall -Wextra -Werror)
 
 target_sources(xcan_app PRIVATE app/fw/can_task.c app/fw/usb_can_link.c)
 target_link_libraries(xcan_app PRIVATE gs_usb ctrl_proto can_diag usb_cherry fdcan)
+
+add_library(boot_policy STATIC module/boot_policy/boot_policy.c)
+target_include_directories(boot_policy PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/boot_policy")
+target_compile_options(boot_policy PRIVATE -Wall -Wextra -Werror)
+
+add_library(config_store STATIC module/config_store/config_store.c)
+target_include_directories(config_store PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/config_store")
+target_link_libraries(config_store PRIVATE xcan_interface lib)
+target_compile_options(config_store PRIVATE -Wall -Wextra -Werror)
+
+add_library(fw_update STATIC module/fw_update/fw_update.c)
+target_include_directories(fw_update PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/fw_update")
+target_link_libraries(fw_update PUBLIC xcan_interface PRIVATE lib)
+target_compile_options(fw_update PRIVATE -Wall -Wextra -Werror)
