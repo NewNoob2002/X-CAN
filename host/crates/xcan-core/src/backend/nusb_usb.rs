@@ -11,12 +11,15 @@ use nusb::transfer::{
 use nusb::{DeviceInfo, Endpoint, ErrorKind, Interface, MaybeFuture};
 
 use crate::backend::gs_usb_bus::GsUsbBus;
+use crate::backend::jcan_bus::JcanBus;
 use crate::error::{Result, XcanError};
-use crate::transport::{BulkTransport, ControlTransport, DeviceDiscovery, usb_ids};
+use crate::transport::{BulkTransport, ControlTransport, DeviceDiscovery, jcan_ids, usb_ids};
 use crate::types::{CanChannelConfig, DeviceDescriptor, DeviceMode};
 
 /// A CAN channel driven directly over USB, without a kernel CAN driver.
 pub type NusbCanBus = GsUsbBus<NusbControlTransport, NusbBulkTransport>;
+/// A CAN channel on a JCAN adapter.
+pub type NusbJcanBus = JcanBus<NusbBulkTransport>;
 
 /// Select a single device, optionally by its case-insensitive chip UID.
 pub fn select_device(
@@ -171,19 +174,54 @@ impl NusbDiscovery {
             usb_ids::INTERFACE_CAN,
             detach_kernel_driver,
         )?;
-        let ep_in = control
-            .interface
-            .endpoint(usb_ids::EP_CAN_IN)
-            .map_err(|error| map_usb_error("opening X-CAN bulk IN endpoint", error))?;
-        let ep_out = control
-            .interface
-            .endpoint(usb_ids::EP_CAN_OUT)
-            .map_err(|error| map_usb_error("opening X-CAN bulk OUT endpoint", error))?;
-        let bulk = NusbBulkTransport {
-            ep_in: Mutex::new(ep_in),
-            ep_out: Mutex::new(ep_out),
-        };
+        let bulk =
+            NusbBulkTransport::open(&control.interface, usb_ids::EP_CAN_IN, usb_ids::EP_CAN_OUT)?;
         Ok((control, bulk))
+    }
+
+    fn enumerate_jcan() -> Result<impl Iterator<Item = (String, DeviceInfo)>> {
+        let devices = nusb::list_devices()
+            .wait()
+            .map_err(|error| map_usb_error("enumerating JCAN devices", error))?;
+        Ok(devices.filter_map(|info| {
+            let matches = (info.vendor_id(), info.product_id()) == (jcan_ids::VID, jcan_ids::PID)
+                && info.product_string() == Some(jcan_ids::PRODUCT);
+            let serial = info.serial_number().filter(|_| matches)?.to_owned();
+            Some((serial, info))
+        }))
+    }
+
+    /// List the serial numbers of connected JCAN adapters.
+    pub fn scan_jcan(&self) -> Result<Vec<String>> {
+        Ok(Self::enumerate_jcan()?.map(|(serial, _)| serial).collect())
+    }
+
+    /// Open the JCAN adapter with this serial number and start its CAN channel.
+    /// `termination` switches its built-in resistor.
+    pub fn open_jcan(
+        &self,
+        serial: &str,
+        config: CanChannelConfig,
+        termination: bool,
+    ) -> Result<NusbJcanBus> {
+        let (_, info) = Self::enumerate_jcan()?
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(serial))
+            .ok_or_else(|| XcanError::NotFound(format!("JCAN serial {serial}")))?;
+        let interface = info
+            .open()
+            .wait()
+            .map_err(|error| map_usb_error("opening JCAN device", error))?
+            .claim_interface(jcan_ids::INTERFACE)
+            .wait()
+            .map_err(|error| map_usb_error("claiming JCAN interface", error))?;
+        let command = NusbBulkTransport::open(
+            &interface,
+            jcan_ids::EP_COMMAND_IN,
+            jcan_ids::EP_COMMAND_OUT,
+        )?;
+        let events =
+            NusbBulkTransport::open(&interface, jcan_ids::EP_EVENT_IN, jcan_ids::EP_EVENT_OUT)?;
+        JcanBus::start(command, events, config, termination)
     }
 }
 
@@ -277,10 +315,25 @@ impl ControlTransport for NusbControlTransport {
     }
 }
 
-/// Bulk transfers on the X-CAN `gs_usb` interface.
+/// Bulk transfers on one pair of endpoints.
 pub struct NusbBulkTransport {
     ep_in: Mutex<Endpoint<Bulk, In>>,
     ep_out: Mutex<Endpoint<Bulk, Out>>,
+}
+
+impl NusbBulkTransport {
+    fn open(interface: &Interface, ep_in: u8, ep_out: u8) -> Result<Self> {
+        let ep_in = interface
+            .endpoint(ep_in)
+            .map_err(|error| map_usb_error("opening bulk IN endpoint", error))?;
+        let ep_out = interface
+            .endpoint(ep_out)
+            .map_err(|error| map_usb_error("opening bulk OUT endpoint", error))?;
+        Ok(Self {
+            ep_in: Mutex::new(ep_in),
+            ep_out: Mutex::new(ep_out),
+        })
+    }
 }
 
 impl Drop for NusbBulkTransport {

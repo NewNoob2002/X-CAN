@@ -13,7 +13,7 @@ use crate::types::{CanChannelConfig, CanFrame, CanState, FrameDirection};
 /// Frames handed to the device whose echo has not come back yet (Linux `gs_usb` uses 10 too).
 const MAX_IN_FLIGHT: usize = 10;
 /// Frames received while `send` waits, kept for later `recv` calls.
-const BACKLOG_CAPACITY: usize = 4096;
+pub(crate) const BACKLOG_CAPACITY: usize = 4096;
 /// The firmware applies start and stop requests asynchronously, in its CAN task.
 const MODE_TIMEOUT: Duration = Duration::from_millis(500);
 const MODE_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -25,7 +25,7 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 const SEND_SLICE: Duration = Duration::from_millis(10);
 const SEND_POLL: Duration = Duration::from_millis(1);
 /// `CAN_ERR_BUSOFF` from Linux `can/error.h`.
-const ERROR_BUS_OFF: u32 = 0x40;
+pub(crate) const ERROR_BUS_OFF: u32 = 0x40;
 
 /// A running CAN channel on the X-CAN `gs_usb` interface.
 ///
@@ -326,7 +326,7 @@ impl<C: ControlTransport, B: BulkTransport> Drop for GsUsbBus<C, B> {
     }
 }
 
-fn send_timeout() -> XcanError {
+pub(crate) fn send_timeout() -> XcanError {
     XcanError::Timeout {
         operation: "sending a CAN frame (is another node on the bus acknowledging?)".into(),
     }

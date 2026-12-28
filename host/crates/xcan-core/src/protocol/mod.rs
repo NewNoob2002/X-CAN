@@ -3,3 +3,4 @@
 pub mod boot;
 pub mod control;
 pub mod gs_usb;
+pub mod jcan;

@@ -19,6 +19,20 @@ pub mod usb_ids {
     pub const EP_CAN_OUT: u8 = 0x02;
 }
 
+/// USB identity of the JCAN (JTool-CAN) adapter. The vendor ID is not a registered one, so the
+/// product name must match too.
+pub mod jcan_ids {
+    pub const VID: u16 = 0xffff;
+    pub const PID: u16 = 0x0004;
+    pub const PRODUCT: &str = "JTool-CAN";
+
+    pub const INTERFACE: u8 = 0;
+    pub const EP_COMMAND_IN: u8 = 0x82;
+    pub const EP_COMMAND_OUT: u8 = 0x02;
+    pub const EP_EVENT_IN: u8 = 0x83;
+    pub const EP_EVENT_OUT: u8 = 0x03;
+}
+
 /// Vendor-interface EP0 control transfer abstraction (implemented by `nusb` and test fakes).
 pub trait ControlTransport: Send {
     fn mode(&self) -> DeviceMode;
