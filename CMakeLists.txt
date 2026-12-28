@@ -202,3 +202,17 @@ add_library(image_verify STATIC
 target_link_libraries(image_verify PUBLIC xcan_interface PRIVATE mcuboot)
 # MCUboot 的 fih_ret 本身带 volatile，用作返回类型时必然触发该警告。
 target_compile_options(image_verify PRIVATE -Wall -Wextra -Werror -Wno-ignored-qualifiers)
+
+add_library(boot_policy STATIC module/boot_policy/boot_policy.c)
+target_include_directories(boot_policy PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/boot_policy")
+target_compile_options(boot_policy PRIVATE -Wall -Wextra -Werror)
+
+add_library(config_store STATIC module/config_store/config_store.c)
+target_include_directories(config_store PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/config_store")
+target_link_libraries(config_store PRIVATE xcan_interface lib)
+target_compile_options(config_store PRIVATE -Wall -Wextra -Werror)
+
+add_library(fw_update STATIC module/fw_update/fw_update.c)
+target_include_directories(fw_update PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/fw_update")
+target_link_libraries(fw_update PUBLIC xcan_interface PRIVATE lib)
+target_compile_options(fw_update PRIVATE -Wall -Wextra -Werror)
