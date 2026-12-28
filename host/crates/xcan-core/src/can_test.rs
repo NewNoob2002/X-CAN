@@ -7,8 +7,8 @@ use crate::protocol::gs_usb::{CAN_EFF_MASK, CAN_SFF_MASK, dlc_to_len};
 use crate::{CanBus, CanFrame, FrameDirection, Result, XcanError};
 
 const POLL: Duration = Duration::from_millis(2);
-// Allow the JCAN backend to report accepted frames that never left its transmit queue.
-const FINAL_DRAIN: Duration = Duration::from_millis(500);
+// JCAN reports on a 100 ms cadence and waits 300 ms of inactivity to declare a drop.
+const FINAL_DRAIN: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestDirection {
@@ -59,7 +59,15 @@ impl CanTestReport {
     pub fn passed(&self) -> bool {
         let fwd = &self.xcan_to_jcan;
         let rev = &self.jcan_to_xcan;
-        fwd.lost == 0
+        let received = if rev.sent == 0 {
+            fwd.matched
+        } else {
+            rev.matched
+        };
+        let tolerated_jcan_loss = (rev.sent / 100).max(1);
+        received > 0
+            && self.jcan_tx_dropped <= tolerated_jcan_loss
+            && fwd.lost == 0
             && fwd.mismatched == 0
             && rev.lost == 0
             && rev.mismatched == 0
@@ -293,9 +301,7 @@ impl Traffic {
             sent: self.sent,
             received: self.received,
             matched: self.matched,
-            lost: (self.sent - self.matched)
-                .saturating_sub(known_drops)
-                .saturating_sub(mismatched),
+            lost: (self.sent - self.matched).saturating_sub(known_drops),
             mismatched,
         }
     }
