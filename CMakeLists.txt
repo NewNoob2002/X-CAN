@@ -180,10 +180,20 @@ target_include_directories(ctrl_proto PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module
 target_link_libraries(ctrl_proto PUBLIC xcan_interface PRIVATE lib)
 target_compile_options(ctrl_proto PRIVATE -Wall -Wextra -Werror)
 
+add_library(inject_policy STATIC module/inject/inject_policy.c)
+target_include_directories(inject_policy PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/inject")
+target_link_libraries(inject_policy PUBLIC xcan_interface PRIVATE lib)
+target_compile_options(inject_policy PRIVATE -Wall -Wextra -Werror)
+
 add_library(fdcan STATIC driver/bus/fdcan.c driver/bus/fdcan_logic.c driver/bus/can_timestamp.c)
 target_include_directories(fdcan PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
 target_link_libraries(fdcan PUBLIC xcan_interface PRIVATE stm32g431 bsp)
 target_compile_options(fdcan PRIVATE -Wall -Wextra -Werror -mgeneral-regs-only)
+
+add_library(inject_driver STATIC driver/bus/inject.c driver/bus/inject_logic.c)
+target_include_directories(inject_driver PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(inject_driver PUBLIC xcan_interface PRIVATE stm32g431 bsp)
+target_compile_options(inject_driver PRIVATE -Wall -Wextra -Werror -mgeneral-regs-only)
 
 add_library(can_diag STATIC module/can_diag/can_diag.c)
 target_include_directories(can_diag PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/can_diag")
@@ -239,8 +249,8 @@ target_link_libraries(fw_update PUBLIC xcan_interface PRIVATE lib)
 target_compile_options(fw_update PRIVATE -Wall -Wextra -Werror)
 
 target_sources(xcan_app PRIVATE app/fw/app_health.c app/fw/can_task.c app/fw/usb_can_link.c)
-target_link_libraries(xcan_app PRIVATE gs_usb ctrl_proto can_diag usb_cherry usb_desc_app
-    fdcan watchdog boot_handoff
+target_link_libraries(xcan_app PRIVATE gs_usb ctrl_proto inject_policy can_diag usb_cherry usb_desc_app
+    fdcan inject_driver watchdog boot_handoff
 )
 
 target_sources(xcan_boot PRIVATE "${platform_dir}/startup/launch.c")

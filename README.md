@@ -92,6 +92,21 @@ Bus-off 后等待主机执行 `ip link set can0 down` 再 `ip link set can0 up`�
 
 RX、TX 活动灯分别在收到帧、成功发送帧后点亮至少 50 ms，持续流量会延长点亮时间。错误灯在 bus-off、error-passive、时钟或初始化故障时常亮。 [上板验证计划](docs/validation/m3-plan.md)
 
+## 错误注入
+
+用于通过硬件定时器向总线注入可控宽度的显性脉冲，验证对端节点的错误检测、bus-off 与恢复行为。**注入会破坏总线通信，只能用于测试总线。** [控制接口协议](docs/protocol/control.md#错误注入0x200x23)
+
+使用前需先启动 CAN 通道（如 `sudo ip link set can0 up`）：
+
+```sh
+uv run tools/xcan_inject.py status
+uv run tools/xcan_inject.py pulse --width 2.5us
+uv run tools/xcan_inject.py frame --width 1us --delay 10.2bit --bitrate 1000000 --count 5
+uv run tools/xcan_inject.py lock
+```
+
+工具在退出或中断时会发送上锁命令；解锁超时、CAN 停止或 USB 断开时设备也会自动上锁。结果中的实测宽度取自收发器接收输出，在脉冲开始后测量第一段显性电平（驱动已补偿硬件路径固有展宽，静默总线上误差约 ±14 ns）；帧内注入若与相邻显性位或错误标志相连，实测宽度会大于设定脉宽。
+
 ## 主机测试
 
 主机测试需要原生 GCC、Ruby ≥ 3.0 和 Ceedling 1.2.3。请在仓库根目录运行以下命令。

@@ -52,6 +52,7 @@
     - :ignore
     - :array
     - :callback
+    - :expect_any_args
     - :return_thru_ptr
 
 :sanitize:

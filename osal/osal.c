@@ -81,6 +81,11 @@ uint32_t osal_uptime_ms(void)
     return xTaskGetTickCount();
 }
 
+uint32_t osal_uptime_ms_from_isr(void)
+{
+    return xTaskGetTickCountFromISR();
+}
+
 uint32_t osal_stack_min_free_words(osal_task_id_t id)
 {
     if ((id >= OSAL_TASK_COUNT) || (s_handles[id] == NULL))
