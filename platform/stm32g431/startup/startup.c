@@ -54,3 +54,10 @@ _Noreturn void platform_reset(void)
     (void)main();
     platform_halt();
 }
+
+_Noreturn void platform_system_reset(void)
+{
+    /* 先屏蔽可屏蔽中断，避免复位请求发出前再次响应外设中断。 */
+    __disable_irq();
+    NVIC_SystemReset();
+}

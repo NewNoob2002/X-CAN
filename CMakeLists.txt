@@ -130,7 +130,6 @@ target_compile_options(cherryusb PRIVATE
 
 add_library(usb_cherry STATIC
     driver/bus/usb_cherry.c
-    driver/bus/usb_descriptors.c
     driver/bus/usb_setup_filter.c
 )
 target_include_directories(usb_cherry PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
@@ -145,6 +144,36 @@ target_link_options(usb_cherry INTERFACE
     "LINKER:--wrap=usbd_event_ep0_setup_complete_handler"
     "LINKER:--wrap=usbd_event_ep_out_complete_handler"
 )
+
+add_library(usb_desc_app STATIC driver/bus/usb_descriptors.c)
+target_include_directories(usb_desc_app PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(usb_desc_app PUBLIC xcan_interface)
+target_compile_options(usb_desc_app PRIVATE -Wall -Wextra -Werror)
+
+add_library(usb_desc_boot STATIC driver/bus/usb_descriptors_boot.c)
+target_include_directories(usb_desc_boot PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(usb_desc_boot PUBLIC xcan_interface)
+target_compile_options(usb_desc_boot PRIVATE -Wall -Wextra -Werror)
+
+add_library(flash STATIC driver/bus/flash.c driver/bus/flash_logic.c)
+target_include_directories(flash PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(flash PUBLIC xcan_interface PRIVATE stm32g431)
+target_compile_options(flash PRIVATE -Wall -Wextra -Werror -mgeneral-regs-only)
+
+add_library(crc STATIC driver/bus/crc.c)
+target_include_directories(crc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(crc PUBLIC xcan_interface PRIVATE stm32g431)
+target_compile_options(crc PRIVATE -Wall -Wextra -Werror)
+
+add_library(watchdog STATIC driver/bus/watchdog.c)
+target_include_directories(watchdog PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(watchdog PUBLIC xcan_interface PRIVATE stm32g431)
+target_compile_options(watchdog PRIVATE -Wall -Wextra -Werror)
+
+add_library(boot_handoff STATIC driver/bus/boot_handoff.c driver/bus/boot_handoff_logic.c)
+target_include_directories(boot_handoff PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(boot_handoff PUBLIC xcan_interface PRIVATE stm32g431)
+target_compile_options(boot_handoff PRIVATE -Wall -Wextra -Werror)
 
 add_library(gs_usb STATIC module/gs_usb/gs_usb.c)
 target_include_directories(gs_usb PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/gs_usb")
@@ -166,5 +195,7 @@ target_include_directories(can_diag PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/c
 target_link_libraries(can_diag PUBLIC xcan_interface)
 target_compile_options(can_diag PRIVATE -Wall -Wextra -Werror)
 
-target_sources(xcan_app PRIVATE app/fw/can_task.c app/fw/usb_can_link.c)
-target_link_libraries(xcan_app PRIVATE gs_usb ctrl_proto can_diag usb_cherry fdcan)
+target_sources(xcan_app PRIVATE app/fw/app_health.c app/fw/can_task.c app/fw/usb_can_link.c)
+target_link_libraries(xcan_app PRIVATE gs_usb ctrl_proto can_diag usb_cherry usb_desc_app
+    fdcan watchdog boot_handoff
+)

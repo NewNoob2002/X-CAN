@@ -9,7 +9,7 @@
 | `0x01` | `GET_INFO` | IN (D2H) | `0` | 24 B | 支持 |
 | `0x02` | `GET_STATUS` | IN (D2H) | `0` | 20 B | 支持 |
 | `0x03` | `GET_CAN_DIAG` | IN (D2H) | `0` | 64 B | 支持（由 `capabilities.bit2` 指示） |
-| `0x10` | `ENTER_BOOT` | OUT (H2D) | `0` | 保留 | 保留，STALL |
+| `0x10` | `ENTER_BOOT` | OUT (H2D) | `0` | 0 B | 支持（由 `capabilities.bit0` 指示） |
 | `0x20`～`0x2F` | 错误注入请求 | 保留 | `0` | 保留 | 保留，STALL |
 
 ## 载荷布局
@@ -65,13 +65,20 @@
 | `56` | 4 | `u32` | `rx_fps` | 最近 1 秒接收帧率（帧/秒） |
 | `60` | 4 | `u32` | `tx_fps` | 最近 1 秒发送帧率（帧/秒） |
 
+### `0x10 ENTER_BOOT`（0 字节）
+
+仅当 `GET_INFO.capabilities` 的 `bit0`（`ENTER_BOOT`）置位时有效；未置位时回复 `STALL`。请求须为 OUT 方向、`wValue = 0`、`wLength = 0`，任何其他形式（IN、非零 `wValue` 或非零 `wLength`）一律回复 `STALL`。
+
+设备在 USB 中断中接受请求并先完成 USB 状态阶段，随后在任务上下文中停止 CAN、使收发器进入待机，在备份交接区登记进入 Boot 并触发系统复位；从收到请求到复位的总耗时不超过 500 ms。
+
 ## 错误行为
 
 - 以下情况一律回复 USB `STALL`：
   - 接口号不是 `1`；
   - `wValue != 0`；
-  - 传输方向错误（如对 `GET_INFO`/`GET_STATUS`/`GET_CAN_DIAG` 发 OUT）；
-  - 保留请求（`0x10`、`0x20+`）或未知 `bRequest`。
+  - 传输方向错误（如对 `GET_INFO`/`GET_STATUS`/`GET_CAN_DIAG` 发 OUT，或对 `ENTER_BOOT` 发 IN）；
+  - `ENTER_BOOT` 的 `wLength != 0`；
+  - 保留请求（`0x20+`）或未知 `bRequest`。
 - IN 请求的 `wLength` 处理遵循 USB 惯例：
   - `wLength < 载荷长度`：返回前 `wLength` 字节的截断前缀（`wLength == 0` 返回 0 字节）；
   - `wLength >= 载荷长度`：返回完整定长载荷（短包结束）。

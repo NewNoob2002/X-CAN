@@ -60,7 +60,7 @@ static uint8_t const EXPECTED_INFO[24] = {
     0x01U, 0x00U,               /* protocol_version = 1 */
     0x00U, 0x00U,               /* reserved0 = 0 */
     0x00U, 0x02U, 0x01U, 0x03U, /* fw 0.2.1, hw_rev 3 */
-    0x04U, 0x00U, 0x00U, 0x00U, /* capabilities = bit2(CAN_DIAG)，未支持位清零 */
+    0x05U, 0x00U, 0x00U, 0x00U, /* capabilities = bit0(ENTER_BOOT) | bit2(CAN_DIAG)，未支持位清零 */
     0x11U, 0x22U, 0x33U, 0x44U,
     0x55U, 0x66U, 0x77U, 0x88U,
     0x99U, 0xAAU, 0xBBU, 0xCCU
@@ -285,6 +285,39 @@ void test_in_truncation_returns_exact_prefix_without_overrun (void)
     }
 }
 
+void test_enter_boot_accepts_only_out_zero_value_zero_length (void)
+{
+    uint8_t buf[16] = { 0U };
+    uint32_t out_len = 0xFFFFFFFFU;
+    usb_control_request_t req = make_ctrl_req(CTRL_PROTO_REQ_ENTER_BOOT, 0U, 0U, false);
+
+    TEST_ASSERT_TRUE(ctrl_proto_on_control(&req, NULL, &out_len, NULL, NULL, NULL));
+    TEST_ASSERT_EQUAL_UINT32(0U, out_len);
+
+    out_len = 0xFFFFFFFFU;
+    TEST_ASSERT_TRUE(ctrl_proto_on_control(&req, buf, &out_len, &SAMPLE_INFO, &SAMPLE_STATUS, &SAMPLE_CAN_DIAG));
+    TEST_ASSERT_EQUAL_UINT32(0U, out_len);
+
+    /* IN 方向必须 STALL。 */
+    req = make_ctrl_req(CTRL_PROTO_REQ_ENTER_BOOT, 0U, 0U, true);
+    TEST_ASSERT_FALSE(ctrl_proto_on_control(&req, buf, &out_len, &SAMPLE_INFO, &SAMPLE_STATUS, &SAMPLE_CAN_DIAG));
+    req = make_ctrl_req(CTRL_PROTO_REQ_ENTER_BOOT, 0U, 4U, true);
+    TEST_ASSERT_FALSE(ctrl_proto_on_control(&req, buf, &out_len, &SAMPLE_INFO, &SAMPLE_STATUS, &SAMPLE_CAN_DIAG));
+
+    /* 非零 wLength 必须 STALL。 */
+    req = make_ctrl_req(CTRL_PROTO_REQ_ENTER_BOOT, 0U, 1U, false);
+    TEST_ASSERT_FALSE(ctrl_proto_on_control(&req, buf, &out_len, &SAMPLE_INFO, &SAMPLE_STATUS, &SAMPLE_CAN_DIAG));
+    req = make_ctrl_req(CTRL_PROTO_REQ_ENTER_BOOT, 0U, 16U, false);
+    TEST_ASSERT_FALSE(ctrl_proto_on_control(&req, buf, &out_len, &SAMPLE_INFO, &SAMPLE_STATUS, &SAMPLE_CAN_DIAG));
+
+    /* 非零 wValue 或错误接口必须 STALL。 */
+    req = make_ctrl_req(CTRL_PROTO_REQ_ENTER_BOOT, 1U, 0U, false);
+    TEST_ASSERT_FALSE(ctrl_proto_on_control(&req, buf, &out_len, &SAMPLE_INFO, &SAMPLE_STATUS, &SAMPLE_CAN_DIAG));
+    req = make_ctrl_req(CTRL_PROTO_REQ_ENTER_BOOT, 0U, 0U, false);
+    req.interface_number = (uint8_t)USB_INTERFACE_CAN;
+    TEST_ASSERT_FALSE(ctrl_proto_on_control(&req, buf, &out_len, &SAMPLE_INFO, &SAMPLE_STATUS, &SAMPLE_CAN_DIAG));
+}
+
 void test_reserved_unknown_and_malformed_requests_stall (void)
 {
     uint8_t buf[80] = { 0U };
@@ -292,7 +325,6 @@ void test_reserved_unknown_and_malformed_requests_stall (void)
     uint8_t const reserved_or_unknown[] = {
         0x00U,
         0x04U,
-        CTRL_PROTO_REQ_ENTER_BOOT,
         CTRL_PROTO_REQ_INJECT_BASE,
         0x21U,
         0x2FU,

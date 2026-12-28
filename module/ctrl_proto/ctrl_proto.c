@@ -160,8 +160,18 @@ ctrl_proto_on_control (usb_control_request_t const * p_request,
         }
 
         case CTRL_PROTO_REQ_ENTER_BOOT:
+        {
+            if (p_request->device_to_host || (0U != p_request->length))
+            {
+                return false;
+            }
+
+            *p_length = 0U;
+            return true;
+        }
+
         default:
-            /* 0x10 ENTER_BOOT、0x20+ 注入请求及其他未知编号本版本一律 STALL。 */
+            /* 0x20+ 注入请求及其他未知编号本版本一律 STALL。 */
             return false;
     }
 }

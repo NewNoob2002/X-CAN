@@ -20,6 +20,9 @@ platform_reset_info_t platform_read_reset_info(void);
 /** @brief 屏蔽 IRQ，重新装载 MSP，进入板级安全态后停机。 */
 _Noreturn void platform_halt(void);
 
+/** @brief 屏蔽 IRQ 并触发 Cortex-M4 系统复位（SCB->AIRCR.SYSRESETREQ）。 */
+_Noreturn void platform_system_reset(void);
+
 /** @brief BSP 必须提供无栈、可重复调用的安全态钩子。 */
 void bsp_safe_state(void);
 

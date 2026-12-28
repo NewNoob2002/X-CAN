@@ -2,6 +2,8 @@
 
 #include "usb_setup_filter.h"
 
+TEST_SOURCE_FILE("usb_descriptors.c")
+
 void setUp(void) { }
 void tearDown(void) { }
 
@@ -40,4 +42,25 @@ void test_requests_unsafe_in_upstream_core_are_stalled(void)
     TEST_ASSERT_FALSE(allowed(0x02U, 3U, 0U, 0U, 0U));     /* EP0 halt */
     TEST_ASSERT_FALSE(allowed(0x02U, 3U, 1U, 0x81U, 0U));
     TEST_ASSERT_FALSE(allowed(0x21U, 0U, 0U, 0U, 0U));     /* 类请求 */
+}
+
+void test_boot_profile_allows_interface0_and_rejects_bulk_endpoints(void)
+{
+    static usb_desc_profile_t const boot_profile = {
+        .interface_count = 1U,
+        .has_bulk_endpoints = false,
+        .ep_in = 0U,
+        .ep_out = 0U,
+    };
+    uint8_t const iface0[8] = { 0x81U, 10U, 0U, 0U, 0U, 0U, 1U, 0U };
+    uint8_t const iface1[8] = { 0x81U, 10U, 0U, 0U, 1U, 0U, 1U, 0U };
+    uint8_t const ep0_status[8] = { 0x82U, 0U, 0U, 0U, 0x00U, 0U, 2U, 0U };
+    uint8_t const ep_in_halt[8] = { 0x02U, 1U, 0U, 0U, 0x81U, 0U, 0U, 0U };
+    uint8_t const ep_out_status[8] = { 0x82U, 0U, 0U, 0U, 0x02U, 0U, 2U, 0U };
+
+    TEST_ASSERT_TRUE(usb_setup_allowed_for_profile(iface0, &boot_profile));
+    TEST_ASSERT_FALSE(usb_setup_allowed_for_profile(iface1, &boot_profile));
+    TEST_ASSERT_TRUE(usb_setup_allowed_for_profile(ep0_status, &boot_profile));
+    TEST_ASSERT_FALSE(usb_setup_allowed_for_profile(ep_in_halt, &boot_profile));
+    TEST_ASSERT_FALSE(usb_setup_allowed_for_profile(ep_out_status, &boot_profile));
 }
