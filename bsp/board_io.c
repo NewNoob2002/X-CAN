@@ -1,6 +1,7 @@
 #include "board_io.h"
 
 #include "can_port_if.h"
+#include "inject_port_if.h"
 #include "led_if.h"
 #include "platform_clock.h"
 #include "stm32g431xx.h"
@@ -10,6 +11,7 @@
 #define LED_OUTPUTS (GPIO_MODER_MODE11_0 | GPIO_MODER_MODE12_0 | GPIO_MODER_MODE0_0 | GPIO_MODER_MODE1_0)
 
 #define FDCAN_AF 9U
+#define INJECT_TIM2_AF 1U
 #define CAN_MODE_CHANGE_US 20U
 
 void board_io_init(void)
@@ -68,4 +70,57 @@ void can_port_disconnect(void)
     GPIOC->BSRR = GPIO_BSRR_BS4;
     GPIOB->BSRR = GPIO_BSRR_BS9;
     GPIOB->MODER = (GPIOB->MODER & ~GPIO_MODER_MODE9) | GPIO_MODER_MODE9_0;
+}
+
+void inject_port_init(void)
+{
+    /* 原理图第 4 页、DS12589 表 12/13：PA0=COMP3_INP 模拟输入，PA1=TIM2_CH2(AF1)，PC5=ARM。 */
+    uint32_t const primask = __get_PRIMASK();
+    __disable_irq();
+
+    /* 先锁存 ARM=0、INJECT=0，再配置模式；bsp_safe_state 已开启 GPIOA/GPIOC 时钟。 */
+    GPIOC->BSRR = GPIO_BSRR_BR5;
+    GPIOA->BSRR = GPIO_BSRR_BR1;
+    __DSB();
+
+    GPIOC->OTYPER &= ~GPIO_OTYPER_OT5;
+    GPIOC->PUPDR &= ~GPIO_PUPDR_PUPD5;
+    GPIOC->MODER = (GPIOC->MODER & ~GPIO_MODER_MODE5) | GPIO_MODER_MODE5_0;
+
+    /* 预置 PA1 AF1 与高速输出（DS12589 §5.3.14），缩短 100 ns 脉宽边沿；无上下拉（外部 R5/R6 下拉）。 */
+    GPIOA->AFR[0] = (GPIOA->AFR[0] & ~GPIO_AFRL_AFSEL1) | (INJECT_TIM2_AF << GPIO_AFRL_AFSEL1_Pos);
+    GPIOA->OTYPER &= ~GPIO_OTYPER_OT1;
+    GPIOA->OSPEEDR = (GPIOA->OSPEEDR & ~GPIO_OSPEEDR_OSPEED1) | GPIO_OSPEEDR_OSPEED1_1;
+    GPIOA->PUPDR &= ~(GPIO_PUPDR_PUPD0 | GPIO_PUPDR_PUPD1);
+    GPIOA->MODER = (GPIOA->MODER & ~(GPIO_MODER_MODE0 | GPIO_MODER_MODE1))
+                 | GPIO_MODER_MODE0 | GPIO_MODER_MODE1_0;
+
+    __set_PRIMASK(primask);
+}
+
+void inject_port_arm(void)
+{
+    /* 短暂屏蔽中断：保证 PA1 切 AF1 与置 ARM 不被撤防或同端口 MODER 写打断。 */
+    uint32_t const primask = __get_PRIMASK();
+    __disable_irq();
+
+    GPIOA->MODER = (GPIOA->MODER & ~GPIO_MODER_MODE1) | GPIO_MODER_MODE1_1;
+    __DSB();
+    GPIOC->BSRR = GPIO_BSRR_BS5;
+
+    __set_PRIMASK(primask);
+}
+
+void inject_port_disarm(void)
+{
+    /* 原理图第 4 页：先拉低 ARM 断开与非门，再把 PA1 收回低电平输出；仅用 BSRR 与原子 MODER 读改写。 */
+    uint32_t const primask = __get_PRIMASK();
+    __disable_irq();
+
+    GPIOC->BSRR = GPIO_BSRR_BR5;
+    GPIOA->BSRR = GPIO_BSRR_BR1;
+    __DSB();
+    GPIOA->MODER = (GPIOA->MODER & ~GPIO_MODER_MODE1) | GPIO_MODER_MODE1_0;
+
+    __set_PRIMASK(primask);
 }

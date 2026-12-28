@@ -185,6 +185,11 @@ target_include_directories(fdcan PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus"
 target_link_libraries(fdcan PUBLIC xcan_interface PRIVATE stm32g431 bsp)
 target_compile_options(fdcan PRIVATE -Wall -Wextra -Werror -mgeneral-regs-only)
 
+add_library(inject_driver STATIC driver/bus/inject.c driver/bus/inject_logic.c)
+target_include_directories(inject_driver PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
+target_link_libraries(inject_driver PUBLIC xcan_interface PRIVATE stm32g431 bsp)
+target_compile_options(inject_driver PRIVATE -Wall -Wextra -Werror -mgeneral-regs-only)
+
 add_library(can_diag STATIC module/can_diag/can_diag.c)
 target_include_directories(can_diag PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/can_diag")
 target_link_libraries(can_diag PUBLIC xcan_interface)
