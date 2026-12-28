@@ -12,6 +12,10 @@ ratatui.workspace = true
 crossterm.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
+unicode-width.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+sys-locale.workspace = true
 
 [lints]
 workspace = true

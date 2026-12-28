@@ -1,6 +1,7 @@
 //! Command-line CAN capture, transmission, maintenance, and bench tests for X-CAN.
 
 mod traffic;
+mod ui;
 
 use std::error::Error;
 use std::fs::File;
@@ -36,8 +37,11 @@ struct Cli {
     /// Select X-CAN by USB chip UID (see info).
     #[arg(long, global = true)]
     serial_number: Option<String>,
+    /// Interactive UI language (auto uses the system locale).
+    #[arg(long, value_enum, default_value = "auto")]
+    lang: ui::i18n::LangArg,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -221,10 +225,13 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> CliResult {
-    let discovery = NusbDiscovery;
     let serial = cli.serial_number.as_deref();
+    let Some(command) = cli.command else {
+        return ui::run(cli.lang, serial);
+    };
+    let discovery = NusbDiscovery;
     let open = || maintenance::open_selected(&discovery, serial);
-    match cli.command {
+    match command {
         Command::Info => show_info(&discovery, serial)?,
         Command::Boot => {
             let boot = maintenance::switch_mode(&discovery, open()?, DeviceMode::Boot)?;
