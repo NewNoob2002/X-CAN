@@ -10,9 +10,13 @@ use nusb::transfer::{
 };
 use nusb::{DeviceInfo, Endpoint, ErrorKind, Interface, MaybeFuture};
 
+use crate::backend::gs_usb_bus::GsUsbBus;
 use crate::error::{Result, XcanError};
 use crate::transport::{BulkTransport, ControlTransport, DeviceDiscovery, usb_ids};
-use crate::types::{DeviceDescriptor, DeviceMode};
+use crate::types::{CanChannelConfig, DeviceDescriptor, DeviceMode};
+
+/// A CAN channel driven directly over USB, without a kernel CAN driver.
+pub type NusbCanBus = GsUsbBus<NusbControlTransport, NusbBulkTransport>;
 
 /// Select a single device, optionally by its case-insensitive chip UID.
 pub fn select_device(
@@ -141,6 +145,20 @@ impl NusbDiscovery {
         })
     }
 
+    /// Open App interface 0 and start its CAN channel.
+    ///
+    /// On Linux `detach_kernel_driver` takes the interface from the kernel `gs_usb` driver, which
+    /// removes its `can*` network interface until the bus is dropped.
+    pub fn open_can(
+        &self,
+        serial: &str,
+        detach_kernel_driver: bool,
+        config: CanChannelConfig,
+    ) -> Result<NusbCanBus> {
+        let (control, bulk) = self.open_can_endpoints(serial, detach_kernel_driver)?;
+        GsUsbBus::start(control, bulk, config)
+    }
+
     /// Claim App interface 0 and open its control and bulk endpoints for `gs_usb`.
     pub fn open_can_endpoints(
         &self,
@@ -265,6 +283,21 @@ pub struct NusbBulkTransport {
     ep_out: Mutex<Endpoint<Bulk, Out>>,
 }
 
+impl Drop for NusbBulkTransport {
+    /// A queued transfer keeps the interface claimed until it is reaped. If the process exits
+    /// before that, nusb never gives the interface back to the kernel driver.
+    fn drop(&mut self) {
+        if let Ok(endpoint) = self.ep_in.get_mut() {
+            endpoint.cancel_all();
+            while endpoint.pending() != 0
+                && endpoint
+                    .wait_next_complete(Duration::from_secs(1))
+                    .is_some()
+            {}
+        }
+    }
+}
+
 impl BulkTransport for NusbBulkTransport {
     fn bulk_in(&self, buf: &mut [u8], timeout: Duration) -> Result<usize> {
         const OPERATION: &str = "bulk IN";
@@ -332,13 +365,16 @@ impl<Dir: EndpointDirection> BulkQueue for Endpoint<Bulk, Dir> {
 }
 
 /// Receive one transfer. On timeout it stays queued for the next call: cancelling it could
-/// discard data that arrives at the same moment. Dropping the endpoint cancels it.
+/// discard data that arrives at the same moment.
 fn receive(
     queue: &mut impl BulkQueue,
     requested: usize,
     timeout: Duration,
     operation: &str,
 ) -> Result<Buffer> {
+    // Queue only one transfer. With a hub behind a Type-C adapter (the suspected cause), 4 or
+    // more made bulk OUT stall for milliseconds and cut loopback throughput from 4200 to 400
+    // frames/s. On good links more transfers never gained much or lost fewer frames.
     if queue.pending() == 0 {
         queue.submit(Buffer::new(requested));
     }

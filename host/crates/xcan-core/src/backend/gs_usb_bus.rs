@@ -1,0 +1,333 @@
+//! User-space `gs_usb` CAN channel over any control and bulk transport.
+
+use std::collections::VecDeque;
+use std::io;
+use std::time::{Duration, Instant};
+
+use crate::error::{Result, XcanError};
+use crate::protocol::control::{DEFAULT_IN_TIMEOUT, DEFAULT_OUT_TIMEOUT};
+use crate::protocol::gs_usb::{self, GsChannelState};
+use crate::transport::{BulkTransport, CanBus, ControlTransport, usb_ids};
+use crate::types::{CanChannelConfig, CanFrame, CanState, FrameDirection};
+
+/// Frames handed to the device whose echo has not come back yet (Linux `gs_usb` uses 10 too).
+const MAX_IN_FLIGHT: usize = 10;
+/// Frames received while `send` waits, kept for later `recv` calls.
+const BACKLOG_CAPACITY: usize = 4096;
+/// The firmware applies start and stop requests asynchronously, in its CAN task.
+const MODE_TIMEOUT: Duration = Duration::from_millis(500);
+const MODE_POLL_INTERVAL: Duration = Duration::from_millis(1);
+/// The bulk IN endpoint counts as empty after this long without a frame.
+const DRAIN_IDLE: Duration = Duration::from_millis(20);
+const SEND_TIMEOUT: Duration = Duration::from_secs(1);
+/// While the device refuses data, `send` alternates between writing and reading, so that a
+/// device waiting for the host to read events cannot block it.
+const SEND_SLICE: Duration = Duration::from_millis(10);
+const SEND_POLL: Duration = Duration::from_millis(1);
+/// `CAN_ERR_BUSOFF` from Linux `can/error.h`.
+const ERROR_BUS_OFF: u32 = 0x40;
+
+/// A running CAN channel on the X-CAN `gs_usb` interface.
+///
+/// Every frame sent comes back from [`CanBus::recv`] as [`FrameDirection::TxEcho`] once the device
+/// is done with it. `gs_usb` cannot mark an echo as failed, so an echo does not prove that the
+/// frame reached the bus; `GET_CAN_DIAG.tx_failed` has the real count.
+///
+/// After bus-off the device drops frames until [`Self::restart`]. Dropping the bus stops the
+/// channel.
+pub struct GsUsbBus<C: ControlTransport, B: BulkTransport> {
+    control: C,
+    bulk: B,
+    config: CanChannelConfig,
+    running: bool,
+    bus_off: bool,
+    /// Sent frames indexed by `echo_id`.
+    in_flight: [Option<CanFrame>; MAX_IN_FLIGHT],
+    backlog: VecDeque<CanFrame>,
+}
+
+impl<C: ControlTransport, B: BulkTransport> GsUsbBus<C, B> {
+    /// Check that the device supports `config`, then start the channel.
+    pub fn start(control: C, bulk: B, config: CanChannelConfig) -> Result<Self> {
+        gs_usb::validate_fdcan_config(&config)?;
+        let mut bus = Self {
+            control,
+            bulk,
+            config,
+            running: false,
+            bus_off: false,
+            in_flight: Default::default(),
+            backlog: VecDeque::new(),
+        };
+        // wValue 1 matches the Linux driver.
+        bus.control.control_out(
+            usb_ids::INTERFACE_CAN,
+            gs_usb::BREQ_HOST_FORMAT,
+            1,
+            &gs_usb::encode_host_format(),
+            DEFAULT_OUT_TIMEOUT,
+        )?;
+        let limits =
+            gs_usb::decode_bt_const(&bus.read(gs_usb::BREQ_BT_CONST, gs_usb::LEN_BT_CONST)?)?;
+        if limits.fclk_can != gs_usb::XCAN_FDCAN_CLOCK_HZ {
+            return Err(XcanError::Unsupported(format!(
+                "CAN clock {} Hz (expected {} Hz)",
+                limits.fclk_can,
+                gs_usb::XCAN_FDCAN_CLOCK_HZ
+            )));
+        }
+        let missing = gs_usb::mode_flags_to_wire(config.modes) & !limits.feature;
+        if missing != 0 {
+            return Err(XcanError::Unsupported(format!(
+                "gs_usb channel mode bits {missing:#x}"
+            )));
+        }
+        bus.restart()?;
+        Ok(bus)
+    }
+
+    /// Start the channel again with the same configuration, for example after bus-off.
+    /// Frames still waiting to be sent or received are discarded.
+    pub fn restart(&mut self) -> Result<()> {
+        self.stop()?;
+        self.wait_for_mode(false)?;
+        self.drain()?;
+
+        self.write(
+            gs_usb::BREQ_BITTIMING,
+            &gs_usb::encode_bit_timing(&self.config.nominal),
+        )?;
+        if let Some(data) = &self.config.data {
+            self.write(
+                gs_usb::BREQ_DATA_BITTIMING,
+                &gs_usb::encode_bit_timing(data),
+            )?;
+        }
+        let flags = gs_usb::mode_flags_to_wire(self.config.modes);
+        let started = self
+            .write(gs_usb::BREQ_MODE, &gs_usb::encode_mode(true, flags))
+            .and_then(|()| self.wait_for_mode(true));
+        if let Err(error) = started {
+            let _ = self.stop();
+            return Err(error);
+        }
+        self.running = true;
+        Ok(())
+    }
+
+    /// Read the controller state and error counters.
+    pub fn state(&self) -> Result<GsChannelState> {
+        gs_usb::decode_channel_state(&self.read(gs_usb::BREQ_GET_STATE, gs_usb::LEN_GET_STATE)?)
+    }
+
+    fn read(&self, request: u8, length: usize) -> Result<Vec<u8>> {
+        self.control.control_in(
+            usb_ids::INTERFACE_CAN,
+            request,
+            0,
+            length,
+            DEFAULT_IN_TIMEOUT,
+        )
+    }
+
+    fn write(&self, request: u8, data: &[u8]) -> Result<()> {
+        self.control.control_out(
+            usb_ids::INTERFACE_CAN,
+            request,
+            0,
+            data,
+            DEFAULT_OUT_TIMEOUT,
+        )
+    }
+
+    fn wait_for_mode(&self, running: bool) -> Result<()> {
+        let deadline = Instant::now() + MODE_TIMEOUT;
+        while (self.state()?.state != CanState::Stopped) != running {
+            if Instant::now() >= deadline {
+                return Err(XcanError::Timeout {
+                    operation: format!(
+                        "waiting for the CAN channel to {}",
+                        if running { "start" } else { "stop" }
+                    ),
+                });
+            }
+            std::thread::sleep(MODE_POLL_INTERVAL);
+        }
+        Ok(())
+    }
+
+    /// Discard frames of the previous session, which may use another wire length.
+    fn drain(&self) -> Result<()> {
+        let deadline = Instant::now() + MODE_TIMEOUT;
+        let mut buffer = [0; gs_usb::FRAME_LEN_FD_TS];
+        while Instant::now() < deadline {
+            match self.bulk.bulk_in(&mut buffer, DRAIN_IDLE) {
+                Ok(_) => {}
+                Err(XcanError::Timeout { .. }) => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn require_running(&self) -> Result<()> {
+        if self.running {
+            return Ok(());
+        }
+        Err(io::Error::new(io::ErrorKind::NotConnected, "gs_usb CAN bus is stopped").into())
+    }
+
+    /// Wait for one transfer. `None` means a timeout or an echo that belongs to no sent frame.
+    fn receive_one(&mut self, timeout: Duration) -> Result<Option<CanFrame>> {
+        let mut buffer = [0; gs_usb::FRAME_LEN_FD_TS];
+        let length = match self.bulk.bulk_in(&mut buffer, timeout) {
+            Ok(0) | Err(XcanError::Timeout { .. }) => return Ok(None),
+            Ok(length) => length,
+            Err(error) => return Err(error),
+        };
+        let (frame, echo_id) =
+            gs_usb::decode_rx_frame(&buffer[..length], self.config.modes.hw_timestamp)?;
+        if frame.error && (frame.id & ERROR_BUS_OFF) != 0 {
+            self.bus_off = true;
+        }
+        if frame.direction != FrameDirection::TxEcho {
+            return Ok(Some(frame));
+        }
+        // The echo of a frame the firmware rejected is empty, so return the frame as it was sent.
+        let sent = usize::try_from(echo_id)
+            .ok()
+            .and_then(|slot| self.in_flight.get_mut(slot))
+            .and_then(Option::take);
+        Ok(sent.map(|sent| CanFrame {
+            direction: FrameDirection::TxEcho,
+            timestamp_us: frame.timestamp_us,
+            overflow: frame.overflow,
+            ..sent
+        }))
+    }
+
+    /// Move one received frame, if any, to the backlog.
+    fn pump(&mut self) -> Result<()> {
+        if let Some(frame) = self.receive_one(SEND_POLL)? {
+            self.backlog.push_back(frame);
+            if self.backlog.len() > BACKLOG_CAPACITY {
+                self.backlog.pop_front();
+                if let Some(oldest) = self.backlog.front_mut() {
+                    oldest.overflow = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fail while the device is in bus-off, where it silently drops frames.
+    fn check_bus_off(&mut self) -> Result<()> {
+        if self.bus_off {
+            self.bus_off = self.state()?.state == CanState::BusOff;
+        }
+        if self.bus_off {
+            return Err(io::Error::new(
+                io::ErrorKind::NetworkDown,
+                "CAN controller is in bus-off; restart the channel",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn write_frame(&mut self, wire: &[u8], deadline: Instant) -> Result<()> {
+        let mut sent = 0;
+        loop {
+            // A partly sent frame continues in the next transfer: the device only sees packets.
+            match self.bulk.bulk_out(&wire[sent..], SEND_SLICE) {
+                Ok(length) => sent += length,
+                Err(XcanError::Timeout { .. }) => {}
+                Err(error) => return Err(error),
+            }
+            if sent >= wire.len() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                if sent == 0 {
+                    return Err(send_timeout());
+                }
+                // The next frame would be appended to this one.
+                let _ = self.stop();
+                return Err(XcanError::Protocol(
+                    "the device took only part of a CAN frame; restart the channel".into(),
+                ));
+            }
+            self.pump()?;
+        }
+    }
+}
+
+impl<C: ControlTransport, B: BulkTransport> CanBus for GsUsbBus<C, B> {
+    /// Hand a frame to the device, waiting up to one second for space.
+    fn send(&mut self, frame: &CanFrame) -> Result<()> {
+        self.require_running()?;
+        if self.config.modes.listen_only {
+            return Err(XcanError::InvalidArgument(
+                "cannot send in listen-only mode".into(),
+            ));
+        }
+        // The firmware ignores a timestamp on frames from the host, so none is sent.
+        let mut wire = gs_usb::encode_tx_frame(frame, 0, 0, self.config.modes.fd, false)?;
+
+        let deadline = Instant::now() + SEND_TIMEOUT;
+        let slot = loop {
+            self.check_bus_off()?;
+            if let Some(slot) = self.in_flight.iter().position(Option::is_none) {
+                break slot;
+            }
+            if Instant::now() >= deadline {
+                return Err(send_timeout());
+            }
+            self.pump()?;
+        };
+        wire[..4].copy_from_slice(&(slot as u32).to_le_bytes());
+
+        self.in_flight[slot] = Some(frame.clone());
+        let result = self.write_frame(&wire, deadline);
+        if result.is_err() {
+            self.in_flight[slot] = None;
+        }
+        result
+    }
+
+    fn recv(&mut self, timeout: Duration) -> Result<Option<CanFrame>> {
+        self.require_running()?;
+        if let Some(frame) = self.backlog.pop_front() {
+            return Ok(Some(frame));
+        }
+        let start = Instant::now();
+        loop {
+            let frame = self.receive_one(timeout.saturating_sub(start.elapsed()))?;
+            if frame.is_some() || start.elapsed() >= timeout {
+                return Ok(frame);
+            }
+        }
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        self.running = false;
+        self.bus_off = false;
+        self.in_flight = Default::default();
+        self.backlog.clear();
+        self.write(gs_usb::BREQ_MODE, &gs_usb::encode_mode(false, 0))
+    }
+}
+
+impl<C: ControlTransport, B: BulkTransport> Drop for GsUsbBus<C, B> {
+    fn drop(&mut self) {
+        if self.running {
+            let _ = self.stop();
+        }
+    }
+}
+
+fn send_timeout() -> XcanError {
+    XcanError::Timeout {
+        operation: "sending a CAN frame (is another node on the bus acknowledging?)".into(),
+    }
+}
