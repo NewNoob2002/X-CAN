@@ -54,6 +54,10 @@ class Disconnected(ToolError):
     pass
 
 
+class StallError(ToolError):
+    pass
+
+
 @contextmanager
 def usb_errors(operation):
     try:
@@ -65,7 +69,7 @@ def usb_errors(operation):
         if backend_code == -4 or error.errno in (errno.ENODEV, getattr(errno, "ESHUTDOWN", errno.ENODEV)):
             raise Disconnected(f"{operation}：USB 设备已断开，请重新连接后重试。") from None
         if backend_code == -9 or error.errno == errno.EPIPE:
-            raise ToolError(f"{operation}：设备拒绝请求（STALL），请确认设备模式及固件协议版本。") from None
+            raise StallError(f"{operation}：设备拒绝请求（STALL），请确认设备模式及固件协议版本。") from None
         if backend_code == -3 or error.errno in (errno.EACCES, errno.EPERM):
             hint = "请安装 tools/60-xcan.rules，重新加载 udev 规则并重新插入设备。"
             if sys.platform != "linux":
