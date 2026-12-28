@@ -6,19 +6,19 @@
 
 #include "inject_if.h"
 
-/* 硬件实测固定偏置：总线显性宽度 ≈ 设定值 + 28 ns（U7/U3/TCAN1044A 路径）。 */
-#define INJECT_WIDTH_BIAS_NS       28U
+/* 硬件实测固定偏置：PA1 高速输出下总线显性宽度 ≈ 设定值 + 14 ns（U7/U3/TCAN1044A 路径）。 */
+#define INJECT_WIDTH_BIAS_NS       14U
 /* ISO 11898-1 帧内位填充限制同电平最多 5 位，连续 7 个标称位隐性用于识别帧间空闲。 */
 #define INJECT_IDLE_BITS           7U
 /* TIM4 固定 PSC=1（二分频，144 MHz 时为 72 MHz，16 位量程约 910 µs）。 */
 #define INJECT_TIM4_DIVISOR        2U
 #define INJECT_TIM4_IDLE_MAX_TICKS 0xFFFEU
-/* 保持期（ARR - CCR1）边界：覆盖收发器环路延时，同时不拖慢 1 Mbit/s 11 位重传间隔。 */
+/* 保持期（ARR - CCR1）边界：多帧不拖慢 1 Mbit/s 重传间隔；末帧覆盖 6+6 位主动错误标志回声。 */
 #define INJECT_HOLDOFF_MIN_NS      2000U
 #define INJECT_HOLDOFF_IMM_NS      10000U
-#define INJECT_HOLDOFF_LAST_MAX_NS 350000U
+#define INJECT_HOLDOFF_LAST_MAX_NS 700000U
 #define INJECT_HOLDOFF_MULTI_BITS  2U
-#define INJECT_HOLDOFF_LAST_BITS   7U
+#define INJECT_HOLDOFF_LAST_BITS   14U
 
 typedef struct
 {

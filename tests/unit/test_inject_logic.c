@@ -85,22 +85,22 @@ void test_immediate_plan_applies_bias_and_validates_bounds(void)
         .bit_time_ns = 0U,
     };
 
-    /* 100 ns - 28 ns = 72 ns → round(72 * 144 / 1000) = 10 ticks；CCR2 必须 >= 1 */
+    /* 100 ns - 14 ns = 86 ns → round(86 * 144 / 1000) = 12 ticks；CCR2 必须 >= 1 */
     TEST_ASSERT_TRUE(inject_logic_plan(&req, TIMER_144MHZ, &plan));
     TEST_ASSERT_FALSE(plan.frame_sync);
     TEST_ASSERT_EQUAL_UINT16(1U, plan.count);
     TEST_ASSERT_EQUAL_UINT16(0U, plan.idle_ticks);
     TEST_ASSERT_EQUAL_UINT32(1U, plan.ccr2);
-    TEST_ASSERT_EQUAL_UINT32(11U, plan.ccr1);
-    TEST_ASSERT_EQUAL_UINT32(11U + 1440U, plan.arr_last);
+    TEST_ASSERT_EQUAL_UINT32(13U, plan.ccr1);
+    TEST_ASSERT_EQUAL_UINT32(13U + 1440U, plan.arr_last);
     TEST_ASSERT_EQUAL_UINT32(plan.arr_last, plan.arr_multi);
 
-    /* 500 µs 上限：扣除 28 ns 后为 71996 ticks，绝不超过 72000 ticks */
+    /* 500 µs 上限：扣除 14 ns 后为 71998 ticks，绝不超过 72000 ticks */
     req.width_ns = INJECT_WIDTH_MAX_NS;
     req.bit_time_ns = 2000U;
     TEST_ASSERT_TRUE(inject_logic_plan(&req, TIMER_144MHZ, &plan));
     TEST_ASSERT_EQUAL_UINT32(1U, plan.ccr2);
-    TEST_ASSERT_EQUAL_UINT32(1U + 71996U, plan.ccr1);
+    TEST_ASSERT_EQUAL_UINT32(1U + 71998U, plan.ccr1);
     TEST_ASSERT_TRUE((plan.ccr1 - plan.ccr2) <= inject_logic_max_width_ticks(TIMER_144MHZ));
 
     /* 参数越界全部拒绝 */
@@ -143,9 +143,9 @@ void test_frame_sync_plan_handles_delay_rates_and_alternate_clocks(void)
     TEST_ASSERT_EQUAL_UINT16(10U, plan.count);
     TEST_ASSERT_EQUAL_UINT16(504U, plan.idle_ticks);
     TEST_ASSERT_EQUAL_UINT32(1U, plan.ccr2);
-    TEST_ASSERT_EQUAL_UINT32(1U + 140U, plan.ccr1); /* (1000 - 28) * 144 / 1000 = 139.968 → 140 */
+    TEST_ASSERT_EQUAL_UINT32(1U + 142U, plan.ccr1); /* (1000 - 14) * 144 / 1000 = 141.984 → 142 */
     TEST_ASSERT_EQUAL_UINT32(plan.ccr1 + 288U, plan.arr_multi);
-    TEST_ASSERT_EQUAL_UINT32(plan.ccr1 + 1440U, plan.arr_last);
+    TEST_ASSERT_EQUAL_UINT32(plan.ccr1 + 2016U, plan.arr_last); /* 14 * 1 µs = 14 µs */
 
     /* 最大延迟 10 ms、最大脉宽 500 µs、最大帧数 256、最低速率 20 kbit/s */
     req.count = INJECT_COUNT_MAX;
@@ -155,9 +155,9 @@ void test_frame_sync_plan_handles_delay_rates_and_alternate_clocks(void)
     TEST_ASSERT_TRUE(inject_logic_plan(&req, TIMER_144MHZ, &plan));
     TEST_ASSERT_EQUAL_UINT16(25200U, plan.idle_ticks);
     TEST_ASSERT_EQUAL_UINT32(1440000U, plan.ccr2);
-    TEST_ASSERT_EQUAL_UINT32(1440000U + 71996U, plan.ccr1);
-    TEST_ASSERT_EQUAL_UINT32(plan.ccr1 + 14400U, plan.arr_multi); /* 2 * 50 µs = 100 µs */
-    TEST_ASSERT_EQUAL_UINT32(plan.ccr1 + 50400U, plan.arr_last);  /* 7 * 50 µs = 350 µs */
+    TEST_ASSERT_EQUAL_UINT32(1440000U + 71998U, plan.ccr1);
+    TEST_ASSERT_EQUAL_UINT32(plan.ccr1 + 14400U, plan.arr_multi);  /* 2 * 50 µs = 100 µs */
+    TEST_ASSERT_EQUAL_UINT32(plan.ccr1 + 100800U, plan.arr_last);  /* 14 * 50 µs = 700 µs */
 
     /* 非 144 MHz 时钟推导验证（16 MHz HSI 降级时钟下不写死 144 MHz） */
     req.count = 1U;
@@ -167,7 +167,7 @@ void test_frame_sync_plan_handles_delay_rates_and_alternate_clocks(void)
     TEST_ASSERT_TRUE(inject_logic_plan(&req, TIMER_16MHZ, &plan));
     TEST_ASSERT_EQUAL_UINT16(2800U, plan.idle_ticks); /* 350 µs * 8 MHz = 2800 */
     TEST_ASSERT_EQUAL_UINT32(160U, plan.ccr2);
-    TEST_ASSERT_EQUAL_UINT32(161U, plan.ccr1); /* 72 ns * 16 MHz = 1.152 → 1 tick */
+    TEST_ASSERT_EQUAL_UINT32(161U, plan.ccr1); /* 86 ns * 16 MHz = 1.376 → 1 tick */
     TEST_ASSERT_TRUE((plan.ccr1 - plan.ccr2) <= inject_logic_max_width_ticks(TIMER_16MHZ));
 
     /* 帧同步越界校验 */
