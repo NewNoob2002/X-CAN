@@ -396,6 +396,65 @@ class UsbBackendTests(unittest.TestCase):
             with self.assertRaisesRegex(xcan_fw.ToolError, "权限不足.*tools/60-xcan.rules"):
                 bus.scan((1, 2))
 
+    def windows(self, claim):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(xcan_fw.sys, "platform", "win32"))
+        util = SimpleNamespace(claim_interface=claim)
+        stack.enter_context(patch.dict(sys.modules, {"usb": SimpleNamespace(util=util)}))
+
+    def test_windows_claims_control_interface_before_request(self):
+        for pid, interface in ((1, 1), (2, 0)):
+            with self.subTest(pid=pid):
+                calls = []
+                self.windows(lambda _raw, number: calls.append(("claim", number)))
+                raw = SimpleNamespace(idProduct=pid, ctrl_transfer=lambda *args, **_: calls.append(
+                    ("request", args[3])) or len(args[4]))
+                xcan_fw.Device(raw, UID, lambda _: None).send(0x10, "test")
+                self.assertEqual(calls, [("claim", interface), ("request", interface)])
+
+    def test_other_systems_do_not_claim(self):
+        self.windows(lambda *_: self.fail("claimed"))
+        with patch.object(xcan_fw.sys, "platform", "linux"):
+            self.assertEqual(xcan_fw.claim_control(SimpleNamespace(idProduct=1)), 1)
+
+    def make_bus(self, get_langids):
+        bus = object.__new__(xcan_fw.UsbBus)
+        bus.backend = None
+        bus.find = lambda **_: iter((SimpleNamespace(idProduct=1, iSerialNumber=3),))
+        bus.get_langids = get_langids
+        bus.get_string = lambda *_: UID
+        bus.dispose = lambda _: None
+        return bus
+
+    def test_driver_not_ready_is_clear_error_without_deadline(self):
+        def unsupported(_raw):
+            raise NotImplementedError("Operation not supported")
+
+        with self.assertRaisesRegex(xcan_fw.DriverNotReady, "驱动未就绪.*WinUSB"):
+            self.make_bus(unsupported).scan((1, 2))
+
+    def test_mode_switch_waits_for_driver_of_device_and_control_interface(self):
+        opens, claims = [], []
+
+        def get_langids(_raw):
+            opens.append(1)
+            if len(opens) == 1:
+                raise NotImplementedError
+            return (0x409,)
+
+        def claim(_raw, number):
+            claims.append(number)
+            if len(claims) == 1:
+                raise NotImplementedError
+
+        self.windows(claim)
+        boot = SimpleNamespace(pid=2, serial=UID, initial_idle=lambda: None, operate=lambda *_: None)
+        with patch.object(xcan_fw, "time", Clock()):
+            app = xcan_fw.switch_mode(self.make_bus(get_langids), boot, 1)
+        self.assertEqual((app.pid, app.serial), (1, UID))
+        self.assertEqual((len(opens), claims), (3, [1, 1]))
+
 
 class VersionTests(unittest.TestCase):
     def test_version_encoding_limits(self):

@@ -58,10 +58,18 @@ class StallError(ToolError):
     pass
 
 
+class DriverNotReady(ToolError):
+    pass
+
+
 @contextmanager
 def usb_errors(operation):
     try:
         yield
+    except NotImplementedError:
+        # pyusb 把 libusb 的 NOT_SUPPORTED 转成此异常，Windows 上表示接口还没绑定 WinUSB。
+        raise DriverNotReady(f"{operation}：USB 驱动未就绪，请稍后重试；"
+                             "Windows 上请在设备管理器确认设备使用 WinUSB 驱动。") from None
     except OSError as error:
         backend_code = getattr(error, "backend_error_code", None)
         if backend_code == -7 or error.errno == errno.ETIMEDOUT:
@@ -87,6 +95,17 @@ class Status(NamedTuple):
     next_block: int
 
 
+def claim_control(raw):
+    """返回控制接口号。Windows 上先声明该接口，否则 libusb 可能把请求发到其他接口。"""
+    interface = 0 if raw.idProduct == BOOT_PID else 1
+    # 其他系统的厂商请求无需声明，声明反而会与占用该接口的上位机冲突。
+    if sys.platform == "win32":
+        from usb import util
+
+        util.claim_interface(raw, interface)
+    return interface
+
+
 class Device:
     def __init__(self, raw, serial, dispose):
         self.raw = raw
@@ -106,8 +125,8 @@ class Device:
 
     def transfer(self, request_type, request, value, payload, operation, timeout):
         # Vendor Interface 请求交由 libusb 路由。这里不重配设备、不解绑内核驱动。
-        interface = 0 if self.pid == BOOT_PID else 1
         with usb_errors(operation):
+            interface = claim_control(self.raw)
             return self.raw.ctrl_transfer(request_type, request, value, interface, payload, timeout=timeout)
 
     def read(self, request, length, operation, timeout=IN_TIMEOUT_MS):
@@ -182,12 +201,14 @@ class UsbBus:
                         if deadline is not None:
                             raw.default_timeout = remaining_ms(deadline, IN_TIMEOUT_MS)
                         serial = self.get_string(raw, raw.iSerialNumber, langids[0]) if langids else None
+                        if deadline is not None:
+                            claim_control(raw)  # 复合设备的各接口可能晚于设备本身就绪。
                     if not serial:
                         raise ToolError("X-CAN 缺少芯片 UID 序列号，请检查设备固件。")
                     devices.append(Device(raw, serial, self.dispose))
                 except Disconnected:
                     continue  # 枚举与读取描述符之间设备可能已复位。
-                except TransferTimeout:
+                except (TransferTimeout, DriverNotReady):
                     if deadline is None:
                         raise
                 finally:
