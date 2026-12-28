@@ -9,16 +9,16 @@
 
 #define IRQ_PRIORITY 5U
 #define INIT_POLLS 1024U
-#define TX_MASK ((1U << FDCAN_TX_SLOTS) - 1U)
 /* RM0440 §44.3.6 图 670：G431 的各区大小与地址固定。 */
 #define RX_FIFO0_OFFSET 0x0B0U
 #define RX_FIFO1_OFFSET 0x188U
 #define TX_EVENTS_OFFSET 0x260U
 #define TX_BUFFERS_OFFSET 0x278U
 #define TX_EVENT_WORDS 2U
+/* 错误标志至多 12 位、界定符 8 位、帧间隔 3 位、被动错误的挂起 8 位，共 31 位。 */
+#define ERROR_RECOVERY_BITS 32U
 
 #define RX_INTERRUPTS (FDCAN_IR_RF0N | FDCAN_IR_RF0L | FDCAN_IR_RF1N | FDCAN_IR_RF1L)
-#define TX_INTERRUPTS (FDCAN_IR_TEFN | FDCAN_IR_TCF)
 #define PROTOCOL_INTERRUPTS (FDCAN_IR_PEA | FDCAN_IR_PED)
 #define STATUS_INTERRUPTS (FDCAN_IR_EW | FDCAN_IR_EP | FDCAN_IR_BO)
 #define ALL_INTERRUPT_FLAGS ((FDCAN_IR_ARA << 1U) - 1U)
@@ -55,6 +55,9 @@ static uint32_t s_tx_read;
 static uint32_t s_tx_count;
 static uint32_t s_tx_busy;
 static uint32_t s_modes;
+static uint32_t s_tx_hold_us; /* 单次发送失败后的禁发时长 */
+static uint32_t s_tx_failed_us;
+static bool s_tx_hold;
 static uint32_t s_interrupts;
 static can_notify_fn_t s_notify;
 static bool s_initialized;
@@ -166,8 +169,6 @@ bool can_init(can_notify_fn_t notify)
     {
         return false;
     }
-    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
     NVIC_SetPriority(FDCAN1_IT0_IRQn, IRQ_PRIORITY);
     s_notify = notify;
     s_initialized = true;
@@ -257,7 +258,6 @@ bool can_start(can_config_t const * p_config)
      * 两个 FIFO 均阻塞写入，RFxL 时丢弃新帧并保留已确认的队头。 */
     FDCAN1->RXGFC = 1U << FDCAN_RXGFC_ANFE_Pos;
     FDCAN1->TXBC = 0U; /* ES0431 §2.15.2：仅用 Tx FIFO，不混用专用缓冲。 */
-    FDCAN1->TXBCIE = ((modes & CAN_MODE_ONE_SHOT) != 0U) ? TX_MASK : 0U;
     FDCAN1->ILS = 0U;
     FDCAN1->IR = ALL_INTERRUPT_FLAGS;
 
@@ -273,15 +273,25 @@ bool can_start(can_config_t const * p_config)
     }
 
     s_modes = modes;
+    can_timing_t const * const p_nominal = &p_config->nominal;
+    uint32_t const bit_clocks = p_nominal->brp
+                              * (1U + p_nominal->prop_seg + p_nominal->phase_seg1 + p_nominal->phase_seg2);
+    s_tx_hold_us = ((ERROR_RECOVERY_BITS * bit_clocks) / (CAN_FDCAN_CLOCK_HZ / 1000000U)) + 1U;
+    s_tx_hold = false;
     s_recovering = s_needs_recovery;
     s_interrupts = RX_INTERRUPTS | FDCAN_IR_TEFN | STATUS_INTERRUPTS | PROTOCOL_INTERRUPTS;
     if ((modes & CAN_MODE_ONE_SHOT) != 0U)
     {
-        s_interrupts |= FDCAN_IR_TCF;
+        /* 实测 DAR 的自动取消只置 TXBCF，不产生 TCF。该模式只有一帧在途，
+         * 其结束即 FIFO 发空并产生 TFE，仲裁失败（没有协议错误中断）也由此上报。 */
+        s_interrupts |= FDCAN_IR_TFE;
     }
     uint32_t const next = status_index() ^ 1U;
     s_status[next] = (can_status_t){ .state = s_recovering ? CAN_STATE_BUS_OFF : CAN_STATE_ERROR_ACTIVE };
     publish_status(next);
+    /* 调试器断开时会清除 TRCENA，使计数停住，因此每次启动都重新开启。 */
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
     atomic_store_explicit(&s_irq_max_cycles, 0U, memory_order_relaxed);
     atomic_store_explicit(&s_error_events_lost, 0U, memory_order_relaxed);
     s_running = true;
@@ -311,13 +321,20 @@ bool can_send(can_frame_t const * p_frame, uint32_t tag)
         return false;
     }
 
+    /* 单次发送模式每次只交给硬件一帧，见下方的禁发期。 */
+    uint32_t const slots = ((s_modes & CAN_MODE_ONE_SHOT) != 0U) ? 1U : FDCAN_TX_SLOTS;
+
     /* 优先级 5 的 FDCAN ISR 与任务共用在途槽。较高优先级中断仍可运行。 */
     uint32_t const basepri = __get_BASEPRI();
     __set_BASEPRI_MAX(IRQ_PRIORITY << (8U - __NVIC_PRIO_BITS));
     __ISB();
     bool accepted = false;
-    if ((s_status[status_index()].state != CAN_STATE_BUS_OFF) && ((FDCAN1->CCCR & FDCAN_CCCR_INIT) == 0U)
-        && (s_tx_count < FDCAN_TX_SLOTS) && fdcan_ring_can_reserve_tx(&s_ring, s_tx_count))
+    if (s_tx_hold && ((can_timestamp_us() - s_tx_failed_us) > s_tx_hold_us))
+    {
+        s_tx_hold = false;
+    }
+    if (!s_tx_hold && (s_status[status_index()].state != CAN_STATE_BUS_OFF) && ((FDCAN1->CCCR & FDCAN_CCCR_INIT) == 0U)
+        && (s_tx_count < slots) && fdcan_ring_can_reserve_tx(&s_ring, s_tx_count))
     {
         /* RM0440 §44.3.6、§44.4.27：只写硬件 put index，且其软件完成槽已释放。 */
         uint32_t const fifo = FDCAN1->TXFQS;
@@ -503,7 +520,14 @@ static void drain_tx(uint32_t tefs, uint32_t now, can_status_t * p_status)
         p_event->tag = p_tx->tag;
         p_event->timestamp_us = p_tx->sent ? p_tx->timestamp_us : now;
         p_event->frame = p_tx->frame;
-        p_status->tx_failed += p_tx->sent ? 0U : 1U;
+        if (!p_tx->sent)
+        {
+            /* 实测（TEC 与失败数对照）：DAR 模式下，在上一帧的错误恢复期内提交的帧
+             * 不上总线就被取消，因此等恢复期结束才接受下一帧。 */
+            ++p_status->tx_failed;
+            s_tx_failed_us = now;
+            s_tx_hold = true;
+        }
         --s_tx_count;
         s_tx_busy &= ~(1U << slot);
         s_tx_read = (s_tx_read + 1U) % FDCAN_TX_SLOTS;
@@ -586,7 +610,8 @@ void FDCAN1_IT0_IRQHandler(void)
         fifo0 = rx_cursor(FDCAN1->RXF0S);
         fifo1 = rx_cursor(FDCAN1->RXF1S);
     }
-    bool const tx_work = !bus_off && ((flags & TX_INTERRUPTS) != 0U);
+    bool const tx_work = !bus_off && (((flags & FDCAN_IR_TEFN) != 0U)
+                                   || ((s_modes & CAN_MODE_ONE_SHOT) != 0U));
     uint32_t const tefs = tx_work ? FDCAN1->TXEFS : 0U;
     if (state_changed || report_protocol || tx_work || (fifo0.count != 0U) || (fifo1.count != 0U))
     {

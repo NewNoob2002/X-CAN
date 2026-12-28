@@ -64,7 +64,7 @@ sudo ip link set can0 type can listen-only off one-shot on berr-reporting on
 
 标称速率范围为 20 kbit/s～1 Mbit/s。数据段支持 1、2、4、8 Mbit/s，48 MHz 时钟不能生成精确的 5 Mbit/s。用 `ip -details link show can0` 核对 Linux 最终选定的速率。
 
-Bus-off 后等待主机执行 `ip link set can0 down` 再 `ip link set can0 up`。旧发送作废，重启后控制器等待 129 组连续 11 个隐性位，恢复期的新帧由任务暂存。单次发送失败以及可识别 `echo_id` 的非法主机帧仍会回送 echo 以释放 Linux 发送槽。真实单次失败数见 `GET_CAN_DIAG.tx_failed`，非法主机帧计数见 `GET_STATUS.usb_rx_rejected`。
+Bus-off 后等待主机执行 `ip link set can0 down` 再 `ip link set can0 up`。旧发送作废，重启后控制器等待 129 组连续 11 个隐性位，恢复期的新帧由任务暂存。单次发送失败以及可识别 `echo_id` 的非法主机帧仍会回送 echo 以释放 Linux 发送槽。单次发送模式每次只提交一帧，失败后等待 32 个位时间再发下一帧，保证每帧恰好尝试一次。真实单次失败数见 `GET_CAN_DIAG.tx_failed`，非法主机帧计数见 `GET_STATUS.usb_rx_rejected`。
 
 RX、TX 活动灯分别在收到帧、成功发送帧后点亮至少 50 ms，持续流量会延长点亮时间。错误灯在 bus-off、error-passive、时钟或初始化故障时常亮。 [上板验证计划](docs/validation/m3-plan.md)
 
