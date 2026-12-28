@@ -88,6 +88,22 @@ xcan-tui can-test --count 1000 --nominal-bitrate 500000 --data-bitrate 2000000 \
 
 省略 `--data-bitrate` 对测经典 CAN，设置后混合测试经典 CAN 和 CAN FD。`--sample-point` 以千分比指定，`--rate` 是每方向每秒帧数（`0` 为不限速），`--direction` 支持 `both`、`xcan-to-jcan` 或 `jcan-to-xcan`。丢帧和额外收到的帧分别计数。每个测试方向须收到匹配帧，JCAN 自报的发送丢帧最多容许该方向发送量的 1%（下限为 1 帧），其他丢帧、内容不符和错误会使对测失败。
 
+### 交互式终端界面
+
+不带子命令运行 `xcan-tui` 即可启动交互式终端界面（需在终端中运行，支持 Linux 和 Windows）：
+
+```sh
+xcan-tui                  # 自动跟随系统语言（Linux 按 LC_ALL > LC_MESSAGES > LANG；Windows 跟随系统界面语言）
+xcan-tui --lang zh        # 强制中文界面
+xcan-tui --lang en        # 强制英文界面
+```
+
+- 语言选项：`--lang auto|zh|en`，默认 `auto`（中文 locale 显示中文，其余显示英文；`ID`、`DLC`、`CAN FD`、`BRS` 等术语保持英文，CLI 帮助和错误保持英文）。
+- 通道配置：默认正常模式（应答总线帧），只听模式需显式切换并在顶部状态栏持续显示；X-CAN 数据段速率支持 1/2/4/8 Mbit/s；SocketCAN 使用系统接口配置。
+- 常用快捷键：
+  - 配置页：`↑`/`↓` 选择数据源或参数，`Tab` 切换列表/参数，`←`/`→` 或空格调整参数，`r` 刷新设备列表，`Enter` 打开通道，`q` 退出。
+  - 实时监控：`Tab` 或 `1`/`2`/`3` 切换实时帧 / 按 ID / 发送任务视图；空格或 `p` 暂停显示（后台继续收帧、计数与录制）；`↑`/`↓`/`PgUp`/`PgDn` 滚动；`f`/`G` 跟随最新；`c` 清空显示；`/` 设置 ID/掩码显示过滤（不影响录制）；`w` 启停录制（CSV/JSONL/candump，覆盖前确认）；`t` 单次发送弹窗；发送页 `a`/`e`/`Enter`/`x`/`d` 管理周期任务；`R` 手动重启总线（Bus-Off 后不自动恢复）；`S` 返回配置页；`?` 帮助；`q` 或 `Ctrl-C` 安全退出。
+
 ### 采集与发送
 
 ```sh
