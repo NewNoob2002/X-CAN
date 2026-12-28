@@ -1373,14 +1373,9 @@ fn boot_client_errors_abort_and_config_readback() {
             .status_errors
             .insert(boot::REQ_FW_FINISH, code);
         let client_err = BootClient::new(&dev_err).with_poll_interval(Duration::ZERO);
-        let err = client_err
-            .upload_image(&image, &mut |_, _| {})
-            .unwrap_err();
+        let err = client_err.upload_image(&image, &mut |_, _| {}).unwrap_err();
         match err {
-            XcanError::BootError {
-                code: got,
-                detail,
-            } => {
+            XcanError::BootError { code: got, detail } => {
                 assert_eq!(got, code);
                 assert_eq!(detail, boot::boot_error_detail(code));
             }
@@ -1599,4 +1594,34 @@ fn stream_ring_filter_and_stats() {
     assert_eq!(stats.changed_bytes_mask(&next_123), (1 << 1) | (1 << 3));
     assert_eq!(stats.record(&next_123), (1 << 1) | (1 << 3));
     assert_eq!(stats.changed_bytes_mask(&next_123), 0);
+}
+
+#[test]
+fn stream_stats_keep_error_frames_out_of_id_history() {
+    let data = CanFrame {
+        id: 0x004,
+        extended: false,
+        rtr: false,
+        error: false,
+        fd: false,
+        brs: false,
+        esi: false,
+        overflow: false,
+        direction: FrameDirection::Rx,
+        timestamp_us: None,
+        data: vec![1; 8],
+    };
+    let error = CanFrame {
+        error: true,
+        direction: FrameDirection::Error,
+        data: vec![0; 8],
+        ..data.clone()
+    };
+
+    let mut stats = StreamStats::new();
+    assert_eq!(stats.record(&data), 0);
+    assert_eq!(stats.record(&error), 0);
+    assert_eq!(stats.record(&data), 0);
+    assert_eq!(stats.id_count(0x004, false), 2);
+    assert_eq!((stats.rx_count(), stats.err_count()), (2, 1));
 }

@@ -298,10 +298,7 @@ pub fn validate_signed_image(data: &[u8]) -> Result<u32> {
     }
 
     // TLV info header is at least 4 bytes immediately after image + protected TLV area.
-    let min_total = u64::from(header_size)
-        + u64::from(image_size)
-        + u64::from(protected_size)
-        + 4;
+    let min_total = u64::from(header_size) + u64::from(image_size) + u64::from(protected_size) + 4;
     if min_total > data.len() as u64 {
         return Err(XcanError::InvalidArgument(format!(
             "signed image appears truncated: header requires at least {min_total} bytes, got {}",
@@ -525,13 +522,8 @@ impl<'a, T: ControlTransport + ?Sized> BootClient<'a, T> {
             on_progress(offset + block.len(), total);
         }
 
-        self.transport.control_out(
-            usb_ids::INTERFACE_BOOT,
-            REQ_FW_FINISH,
-            0,
-            &[],
-            OUT_TIMEOUT,
-        )?;
+        self.transport
+            .control_out(usb_ids::INTERFACE_BOOT, REQ_FW_FINISH, 0, &[], OUT_TIMEOUT)?;
         let finish_status = self.wait_idle(FINISH_TIMEOUT, true)?;
         if finish_status.state != BootUpdateState::Done {
             return Err(XcanError::Protocol(format!(
@@ -544,9 +536,8 @@ impl<'a, T: ControlTransport + ?Sized> BootClient<'a, T> {
     }
 
     fn send_block(&self, block: &[u8], number: usize, offset: usize, total: u32) -> Result<()> {
-        let block_num_u16 = u16::try_from(number).map_err(|_| {
-            XcanError::Protocol(format!("block number {number} exceeds u16 range"))
-        })?;
+        let block_num_u16 = u16::try_from(number)
+            .map_err(|_| XcanError::Protocol(format!("block number {number} exceeds u16 range")))?;
         let block_num_u32 = u32::from(block_num_u16);
         let offset_u32 = u32::try_from(offset)
             .map_err(|_| XcanError::Protocol(format!("block offset {offset} exceeds u32 range")))?;

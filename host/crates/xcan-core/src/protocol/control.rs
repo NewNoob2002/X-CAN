@@ -357,11 +357,9 @@ pub fn parse_duration_ns(
             .ok_or_else(|| {
                 XcanError::InvalidArgument(format!("duration '{input}' overflows nanosecond range"))
             })?;
-        let quotient = numerator
-            .checked_div(Decimal::from(rate))
-            .ok_or_else(|| {
-                XcanError::InvalidArgument(format!("duration '{input}' division overflow"))
-            })?;
+        let quotient = numerator.checked_div(Decimal::from(rate)).ok_or_else(|| {
+            XcanError::InvalidArgument(format!("duration '{input}' division overflow"))
+        })?;
         quotient.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero)
     } else {
         let scale = match unit {
@@ -698,10 +696,7 @@ mod tests {
             parse_duration_ns("0.5Ms", WIDTH_MIN_NS, WIDTH_MAX_NS, None).unwrap(),
             500_000
         );
-        assert_eq!(
-            parse_duration_ns("0ns", 0, DELAY_MAX_NS, None).unwrap(),
-            0
-        );
+        assert_eq!(parse_duration_ns("0ns", 0, DELAY_MAX_NS, None).unwrap(), 0);
         assert_eq!(
             parse_duration_ns("10.2BIT", 0, DELAY_MAX_NS, Some(1_000_000)).unwrap(),
             10_200

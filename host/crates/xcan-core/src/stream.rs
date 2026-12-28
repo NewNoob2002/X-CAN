@@ -170,8 +170,12 @@ impl StreamStats {
     /// recorded payload for the same `(id, extended)` pair.
     ///
     /// Bit `i` (`1u64 << i`) is set when byte `i` differs from the previous frame or
-    /// extends past the previous frame's length. Returns `0` for the first frame of an ID.
+    /// extends past the previous frame's length. Returns `0` for the first frame of an ID
+    /// and for error frames, whose `id` holds error class bits rather than an arbitration ID.
     pub fn changed_bytes_mask(&self, frame: &CanFrame) -> u64 {
+        if is_error(frame) {
+            return 0;
+        }
         let Some(prev) = self.by_id.get(&(frame.id, frame.extended)) else {
             return 0;
         };
@@ -186,19 +190,19 @@ impl StreamStats {
     }
 
     /// Record a frame into totals and per-ID history, returning the changed-bytes mask
-    /// relative to the previous payload for that ID.
+    /// relative to the previous payload for that ID. Error frames only count towards totals.
     pub fn record(&mut self, frame: &CanFrame) -> u64 {
-        let mask = self.changed_bytes_mask(frame);
-
-        if frame.error || frame.direction == FrameDirection::Error {
+        if is_error(frame) {
             self.err_count = self.err_count.saturating_add(1);
-        } else {
-            match frame.direction {
-                FrameDirection::Rx => self.rx_count = self.rx_count.saturating_add(1),
-                FrameDirection::TxEcho => self.tx_count = self.tx_count.saturating_add(1),
-                FrameDirection::Error => self.err_count = self.err_count.saturating_add(1),
-            }
+            return 0;
         }
+        if frame.direction == FrameDirection::TxEcho {
+            self.tx_count = self.tx_count.saturating_add(1);
+        } else {
+            self.rx_count = self.rx_count.saturating_add(1);
+        }
+
+        let mask = self.changed_bytes_mask(frame);
 
         let entry = self
             .by_id
@@ -262,6 +266,10 @@ impl StreamStats {
     }
 }
 
+fn is_error(frame: &CanFrame) -> bool {
+    frame.error || frame.direction == FrameDirection::Error
+}
+
 const fn direction_to_str(dir: FrameDirection) -> &'static str {
     match dir {
         FrameDirection::Rx => "rx",
@@ -290,16 +298,16 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(XcanError::InvalidArgument(format!(
             "hex payload '{s}' must have an even number of digits"
         )));
     }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
+    let (pairs, _) = s.as_bytes().as_chunks::<2>();
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi, lo] in pairs {
+        let hi = hex_nibble(hi)?;
+        let lo = hex_nibble(lo)?;
         out.push((hi << 4) | lo);
     }
     Ok(out)

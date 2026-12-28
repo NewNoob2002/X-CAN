@@ -4,7 +4,9 @@
 //! `driver/bus/can_fdcan_limits.h`, and `driver/bus/fdcan_logic.c`.
 
 use crate::error::{Result, XcanError};
-use crate::types::{CanBitTiming, CanChannelConfig, CanFrame, CanModeFlags, CanState, FrameDirection};
+use crate::types::{
+    CanBitTiming, CanChannelConfig, CanFrame, CanModeFlags, CanState, FrameDirection,
+};
 
 // --- gs_usb vendor control request numbers (Linux drivers/net/can/usb/gs_usb.c) ---
 
@@ -352,9 +354,7 @@ pub fn decode_channel_state(data: &[u8]) -> Result<GsChannelState> {
     let state = u8::try_from(raw_state)
         .ok()
         .and_then(CanState::from_raw)
-        .ok_or_else(|| {
-            XcanError::Protocol(format!("unknown gs_usb channel state {raw_state}"))
-        })?;
+        .ok_or_else(|| XcanError::Protocol(format!("unknown gs_usb channel state {raw_state}")))?;
     Ok(GsChannelState {
         state,
         rxerr: read_le_u32(data, 4),
@@ -673,7 +673,7 @@ pub fn timing_fits(timing: &CanBitTiming, limits: &GsTimingLimits) -> bool {
     if timing.brp == 0 || timing.brp < limits.brp_min || timing.brp > limits.brp_max {
         return false;
     }
-    (timing.brp - limits.brp_min) % limits.brp_step == 0
+    (timing.brp - limits.brp_min).is_multiple_of(limits.brp_step)
 }
 
 fn bit_clocks(timing: &CanBitTiming) -> Option<u64> {
@@ -1013,7 +1013,10 @@ mod tests {
             let data = cfg.data.unwrap();
             assert!(data.brp <= 2);
             let clocks = bit_clocks(&data).unwrap();
-            assert_eq!(u64::from(XCAN_FDCAN_CLOCK_HZ) / clocks, u64::from(data_rate));
+            assert_eq!(
+                u64::from(XCAN_FDCAN_CLOCK_HZ) / clocks,
+                u64::from(data_rate)
+            );
             let tdco = validate_fdcan_config(&cfg).unwrap();
             if data_rate > 1_000_000 {
                 assert!(tdco > 0);
@@ -1024,7 +1027,9 @@ mod tests {
 
         // 5 Mbit/s is unachievable cleanly on 48 MHz FDCAN and must be rejected.
         assert!(xcan_channel_config(500_000, Some(5_000_000), 750, fd_modes).is_err());
-        assert!(calculate_bit_timing(XCAN_FDCAN_CLOCK_HZ, 5_000_000, 750, &XCAN_DATA_LIMITS).is_err());
+        assert!(
+            calculate_bit_timing(XCAN_FDCAN_CLOCK_HZ, 5_000_000, 750, &XCAN_DATA_LIMITS).is_err()
+        );
         // Incompatible modes rejected.
         let bad_modes = CanModeFlags {
             listen_only: true,
