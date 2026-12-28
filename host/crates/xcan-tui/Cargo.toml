@@ -1,0 +1,16 @@
+[package]
+name = "xcan-tui"
+description = "Terminal user interface for X-CAN CAN/CAN-FD analyzer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+xcan-core.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

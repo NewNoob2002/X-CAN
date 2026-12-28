@@ -1,0 +1,19 @@
+[package]
+name = "xcan-core"
+description = "Core protocol codecs, stream utilities, and USB/SocketCAN backends for X-CAN"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nusb.workspace = true
+crc32fast.workspace = true
+thiserror.workspace = true
+rust_decimal.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socketcan.workspace = true
+
+[lints]
+workspace = true
