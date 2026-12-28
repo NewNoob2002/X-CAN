@@ -1,7 +1,9 @@
 //! Core protocol codecs, stream utilities, and hardware backends for X-CAN.
 
 pub mod backend;
+pub mod can_test;
 pub mod error;
+pub mod maintenance;
 pub mod protocol;
 pub mod stream;
 pub mod transport;

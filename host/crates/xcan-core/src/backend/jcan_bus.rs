@@ -268,7 +268,7 @@ impl<B: BulkTransport> JcanBus<B> {
             return Ok(());
         }
         self.in_flight.truncate(queued);
-        Err(io::Error::other(format!("JCAN dropped {dropped} frame(s) it had accepted")).into())
+        Err(XcanError::JcanTxDropped(dropped))
     }
 }
 

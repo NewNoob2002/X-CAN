@@ -268,6 +268,11 @@ pub fn encode_boot_config(cfg: &BootConfig) -> Result<[u8; BOOT_CONFIG_LEN]> {
 /// `header_size == 0x200`, non-zero `image_size`, and truncation against
 /// `header_size + image_size + protected_size + 4`.
 pub fn validate_signed_image(data: &[u8]) -> Result<u32> {
+    check_signed_image(data)?;
+    Ok(crc32fast::hash(data))
+}
+
+pub(crate) fn check_signed_image(data: &[u8]) -> Result<()> {
     if data.len() <= HEADER_SIZE || data.len() > APP_CAPACITY {
         return Err(XcanError::InvalidArgument(format!(
             "signed image size {} bytes must be in ({HEADER_SIZE}..={APP_CAPACITY})",
@@ -306,7 +311,7 @@ pub fn validate_signed_image(data: &[u8]) -> Result<u32> {
         )));
     }
 
-    Ok(crc32fast::hash(data))
+    Ok(())
 }
 
 /// Client for Boot Interface 0 firmware update and configuration requests.

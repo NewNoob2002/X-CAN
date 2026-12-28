@@ -574,7 +574,12 @@ impl<'a, T: ControlTransport + ?Sized> ControlClient<'a, T> {
             ));
         }
 
-        let guard = self.unlock_guarded(unlock_seconds)?;
+        let guard = InjectGuard {
+            transport: self.transport,
+            locked: false,
+        };
+        // An unlock transfer can time out after the device has accepted it.
+        self.inject_unlock(unlock_seconds)?;
         let deadline = Instant::now() + Duration::from_secs(u64::from(unlock_seconds));
 
         self.inject_start(req)?;

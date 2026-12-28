@@ -1,9 +1,10 @@
 //! Integration tests for `xcan-core` pure protocol codecs, state machines, and stream utilities.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use xcan_core::maintenance::{ConfigPatch, flash, open_selected, switch_mode};
 use xcan_core::protocol::boot::{
     self, APP_CAPACITY, BLOCK_SIZE, BOOT_CONFIG_LEN, BOOT_INFO_LEN, BOOT_STATUS_LEN, BootClient,
     HEADER_SIZE, IMAGE_MAGIC,
@@ -26,8 +27,9 @@ use xcan_core::stream::{
 use xcan_core::transport::{ControlTransport, usb_ids};
 use xcan_core::{
     AppCapabilities, AppInfo, AppStatus, BootConfig, BootInfo, BootStatus, BootUpdateState,
-    CanBitTiming, CanDiag, CanFrame, CanModeFlags, CanState, DeviceMode, FrameDirection,
-    InjectLockReason, InjectMode, InjectStartRequest, InjectState, InjectStatus, Result, XcanError,
+    CanBitTiming, CanDiag, CanFrame, CanModeFlags, CanState, DeviceDescriptor, DeviceDiscovery,
+    DeviceMode, FrameDirection, InjectLockReason, InjectMode, InjectStartRequest, InjectState,
+    InjectStatus, Result, XcanError,
 };
 
 // ============================================================================
@@ -979,6 +981,26 @@ fn control_client_run_inject_task_normal_retry_and_error_paths() {
     );
 }
 
+#[test]
+fn injection_relocks_when_unlock_times_out() {
+    let device = FakeAppTransport::new(DeviceMode::App, 0x07);
+    device.push_fault(control::REQ_INJECT_UNLOCK, ControlFault::Timeout);
+    let pulse = InjectStartRequest {
+        mode: InjectMode::Immediate,
+        count: 1,
+        width_ns: 2_500,
+        delay_ns: 0,
+    };
+    assert!(matches!(
+        ControlClient::new(&device).run_inject_task(&pulse, 5, Duration::ZERO),
+        Err(XcanError::Timeout { .. })
+    ));
+    assert_eq!(
+        device.requests().last().unwrap().0,
+        control::REQ_INJECT_LOCK
+    );
+}
+
 // ============================================================================
 // Fake Boot ControlTransport for BootClient upgrade, retry, and config tests
 // ============================================================================
@@ -1003,6 +1025,7 @@ enum BootFault {
 
 struct FakeBootState {
     online: bool,
+    app_valid: bool,
     state: BootUpdateState,
     busy_polls: usize,
     error: u8,
@@ -1037,6 +1060,7 @@ impl FakeBootTransport {
             mode: DeviceMode::Boot,
             state: Mutex::new(FakeBootState {
                 online: true,
+                app_valid: true,
                 state: BootUpdateState::Idle,
                 busy_polls: 2, // Simulate initial FW_ABORT busy with stale error=8.
                 error: 8,
@@ -1095,6 +1119,7 @@ impl FakeBootState {
         self.error = 0;
         match req {
             boot::REQ_FW_BEGIN => {
+                self.app_valid = false;
                 self.size = u32::from_le_bytes(payload[0..4].try_into().unwrap());
                 self.crc = u32::from_le_bytes(payload[4..8].try_into().unwrap());
                 self.received.clear();
@@ -1113,6 +1138,7 @@ impl FakeBootState {
                     self.error = 4;
                     self.state = BootUpdateState::Failed;
                 } else {
+                    self.app_valid = true;
                     self.state = BootUpdateState::Done;
                 }
             }
@@ -1193,7 +1219,7 @@ impl ControlTransport for FakeBootTransport {
                 let mut buf = vec![0u8; BOOT_INFO_LEN];
                 buf[0..2].copy_from_slice(&1u16.to_le_bytes());
                 buf[2..5].copy_from_slice(&[1, 2, 3]);
-                buf[5] = 0b111;
+                buf[5] = 0b101 | (u8::from(st.app_valid) << 1);
                 buf[6..8].copy_from_slice(&st.block_size.to_le_bytes());
                 buf[8..12].copy_from_slice(&st.app_capacity.to_le_bytes());
                 buf.truncate(length);
@@ -1313,6 +1339,256 @@ impl ControlTransport for FakeBootTransport {
         }
         Ok(())
     }
+}
+
+struct MaintenanceState {
+    mode: DeviceMode,
+    claimed: bool,
+    open_errors: VecDeque<XcanError>,
+    opens: Vec<DeviceMode>,
+    scans: usize,
+}
+
+struct FakeDiscovery {
+    app: Arc<FakeAppTransport>,
+    boot: Arc<FakeBootTransport>,
+    state: Arc<Mutex<MaintenanceState>>,
+}
+
+impl FakeDiscovery {
+    fn new(mode: DeviceMode) -> Self {
+        Self {
+            app: Arc::new(FakeAppTransport::new(DeviceMode::App, 0x07)),
+            boot: Arc::new(FakeBootTransport::new()),
+            state: Arc::new(Mutex::new(MaintenanceState {
+                mode,
+                claimed: false,
+                open_errors: VecDeque::new(),
+                opens: Vec::new(),
+                scans: 0,
+            })),
+        }
+    }
+}
+
+impl DeviceDiscovery for FakeDiscovery {
+    fn scan(&self, modes: &[DeviceMode]) -> Result<Vec<DeviceDescriptor>> {
+        let mut state = self.state.lock().unwrap();
+        state.scans += 1;
+        Ok(modes
+            .contains(&state.mode)
+            .then(|| DeviceDescriptor {
+                serial: self.app.serial().into(),
+                mode: state.mode,
+                bus_id: "fake".into(),
+                device_address: 1,
+            })
+            .into_iter()
+            .collect())
+    }
+
+    fn open_control(&self, serial: &str, mode: DeviceMode) -> Result<Box<dyn ControlTransport>> {
+        let mut state = self.state.lock().unwrap();
+        assert!(serial.eq_ignore_ascii_case(self.app.serial()));
+        assert!(!state.claimed, "previous interface was not released");
+        if mode != state.mode {
+            return Err(XcanError::NotFound(serial.into()));
+        }
+        if let Some(error) = state.open_errors.pop_front() {
+            return Err(error);
+        }
+        state.opens.push(mode);
+        state.claimed = true;
+        Ok(Box::new(MaintenanceDevice {
+            app: Arc::clone(&self.app),
+            boot: Arc::clone(&self.boot),
+            state: Arc::clone(&self.state),
+            mode,
+        }))
+    }
+}
+
+struct MaintenanceDevice {
+    app: Arc<FakeAppTransport>,
+    boot: Arc<FakeBootTransport>,
+    state: Arc<Mutex<MaintenanceState>>,
+    mode: DeviceMode,
+}
+
+impl MaintenanceDevice {
+    fn transport(&self) -> &dyn ControlTransport {
+        match self.mode {
+            DeviceMode::App => &*self.app,
+            DeviceMode::Boot => &*self.boot,
+        }
+    }
+}
+
+impl ControlTransport for MaintenanceDevice {
+    fn mode(&self) -> DeviceMode {
+        self.mode
+    }
+
+    fn serial(&self) -> &str {
+        self.transport().serial()
+    }
+
+    fn control_in(
+        &self,
+        interface: u8,
+        request: u8,
+        value: u16,
+        length: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let result = self
+            .transport()
+            .control_in(interface, request, value, length, timeout);
+        if self.mode == DeviceMode::Boot && matches!(result, Err(XcanError::Disconnected { .. })) {
+            self.state.lock().unwrap().mode = DeviceMode::App;
+        }
+        result
+    }
+
+    fn control_out(
+        &self,
+        interface: u8,
+        request: u8,
+        value: u16,
+        data: &[u8],
+        timeout: Duration,
+    ) -> Result<()> {
+        self.transport()
+            .control_out(interface, request, value, data, timeout)?;
+        if self.mode == DeviceMode::App && request == control::REQ_ENTER_BOOT {
+            let mut state = self.state.lock().unwrap();
+            state.mode = DeviceMode::Boot;
+            state.open_errors.extend([
+                XcanError::NotFound("boot interface has not enumerated".into()),
+                XcanError::Io(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+                XcanError::Permission {
+                    operation: "claiming Boot".into(),
+                    hint: "udev pending".into(),
+                },
+            ]);
+            return Err(XcanError::Timeout {
+                operation: "ENTER_BOOT status stage".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MaintenanceDevice {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().claimed = false;
+    }
+}
+
+#[test]
+fn maintenance_flashes_from_app_and_reopens_both_mode_interfaces() {
+    let discovery = FakeDiscovery::new(DeviceMode::App);
+    let image = make_signed_image(721);
+    let mut progress = Vec::new();
+    let result = flash(
+        &discovery,
+        Some("89abcdef0123456700000001"),
+        &image,
+        false,
+        &mut |done, total| progress.push((done, total)),
+    )
+    .unwrap();
+    assert_eq!(result.serial, discovery.app.serial());
+    let app = result.app.unwrap();
+    let expected = ControlClient::new(&*discovery.app).get_info().unwrap();
+    assert_eq!(app, expected);
+    assert_eq!(progress.last(), Some(&(image.len(), image.len())));
+    assert_eq!(discovery.boot.state.lock().unwrap().received, image);
+    assert_eq!(
+        discovery.state.lock().unwrap().opens,
+        [DeviceMode::App, DeviceMode::Boot, DeviceMode::App]
+    );
+}
+
+#[test]
+fn maintenance_recovers_an_incomplete_app_directly_from_boot() {
+    for no_reboot in [false, true] {
+        let discovery = FakeDiscovery::new(DeviceMode::Boot);
+        {
+            let mut boot = discovery.boot.state.lock().unwrap();
+            boot.app_valid = false;
+            boot.state = BootUpdateState::Receiving;
+            boot.received = vec![0; BLOCK_SIZE];
+            boot.next_block = 1;
+        }
+        let boot = open_selected(&discovery, None).unwrap();
+        assert!(matches!(
+            switch_mode(&discovery, boot, DeviceMode::App),
+            Err(XcanError::InvalidArgument(_))
+        ));
+        let image = make_signed_image(701);
+        let result = flash(&discovery, None, &image, no_reboot, &mut |_, _| {}).unwrap();
+        assert_eq!(result.app.is_none(), no_reboot);
+        let observed_mode = discovery.state.lock().unwrap().mode;
+        assert_eq!(
+            observed_mode,
+            if no_reboot {
+                DeviceMode::Boot
+            } else {
+                DeviceMode::App
+            }
+        );
+        let boot = discovery.boot.state.lock().unwrap();
+        assert!(boot.app_valid);
+        assert_eq!(boot.received, image);
+    }
+}
+
+#[test]
+fn maintenance_rejects_bad_image_before_discovery() {
+    let discovery = FakeDiscovery::new(DeviceMode::App);
+    let result = flash(
+        &discovery,
+        None,
+        &make_signed_image(600)[..599],
+        false,
+        &mut |_, _| panic!(),
+    );
+    assert!(matches!(result, Err(XcanError::InvalidArgument(_))));
+    let state = discovery.state.lock().unwrap();
+    assert_eq!(state.scans, 0);
+    assert_eq!(state.opens, [] as [DeviceMode; 0]);
+}
+
+#[test]
+fn maintenance_config_patch_preserves_fields_and_checks_readback() {
+    let transport = FakeBootTransport::new();
+    let boot = BootClient::new(&transport).with_poll_interval(Duration::ZERO);
+    let result = ConfigPatch {
+        label: Some(String::new()),
+        ..ConfigPatch::default()
+    }
+    .apply(&boot)
+    .unwrap();
+    assert_eq!(
+        result,
+        BootConfig {
+            hw_revision: 7,
+            serial: "original".into(),
+            label: String::new()
+        }
+    );
+    assert_eq!(boot.read_config().unwrap(), result);
+
+    transport.state.lock().unwrap().bad_readback = true;
+    let error = ConfigPatch {
+        hw_revision: Some(41),
+        ..ConfigPatch::default()
+    }
+    .apply(&boot)
+    .unwrap_err();
+    assert!(matches!(error, XcanError::Protocol(detail) if detail.contains("readback")));
+    assert_eq!(boot.read_config().unwrap(), result);
 }
 
 #[test]

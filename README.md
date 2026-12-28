@@ -64,6 +64,28 @@ uv run tools/xcan_fw.py reboot
 
 若升级中断，重新连接 USB 后直接执行 `flash`，工具会从擦除 App 分区开始重新升级。若设备无法枚举为 App 或 Boot，可使用上文的 SWD 方法恢复 Boot，再通过 USB 升级。
 
+## Rust 维护命令
+
+在 `host/` 下运行 `cargo build -p xcan-tui`，以下示例使用 `target/debug/` 中的 `xcan-tui`（Windows 为 `xcan-tui.exe`）。`info` 列出设备及状态。连接多台 X-CAN 时，在命令上加 `--serial-number <USB UID>`。
+
+```sh
+xcan-tui info
+xcan-tui boot
+xcan-tui config show
+xcan-tui config set --hw-revision 1 --serial XCAN-001 --label bench
+xcan-tui reboot
+xcan-tui flash xcan_app.signed.bin
+xcan-tui inject --yes --width 2.5us
+xcan-tui can-test --count 1000 --nominal-bitrate 500000 --data-bitrate 2000000 \
+  --sample-point 875 --rate 500 --direction both --seed 1
+```
+
+签名仍使用上文的 Python 工具。`flash` 支持从 App 或 Boot 开始，`--no-reboot` 校验成功后留在 Boot。`config set` 保留未提供的字段，空字符串可清除产品序列号或标签。
+
+`inject` 需要已启动的 CAN 通道，会扰乱总线通信，只在隔离测试总线上使用。运行 `can-test` 时将 X-CAN 和 JCAN 直连，开启 X-CAN 的终端电阻，工具会开启 JCAN 的终端电阻。Linux 上 `can-test` 会在运行期间从 `gs_usb` 内核驱动接管接口 0。多台 JCAN 可用 `--jcan-serial-number` 选择。
+
+省略 `--data-bitrate` 对测经典 CAN，设置后混合测试经典 CAN 和 CAN FD。`--sample-point` 以千分比指定，`--rate` 是每方向每秒帧数（`0` 为不限速），`--direction` 支持 `both`、`xcan-to-jcan` 或 `jcan-to-xcan`。JCAN 自报的发送丢帧单独显示，其余丢帧、内容不符和错误会使对测失败。
+
 ## CAN 使用
 
 接口名以实际分配结果为准。以 500 kbit/s 启动经典 CAN，再切换到 500 kbit/s 仲裁、2 Mbit/s 数据段的 CAN FD：

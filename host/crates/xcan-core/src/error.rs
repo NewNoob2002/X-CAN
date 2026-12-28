@@ -44,6 +44,9 @@ pub enum XcanError {
     #[error("boot firmware error (code {code}): {detail}")]
     BootError { code: u8, detail: &'static str },
 
+    #[error("JCAN dropped {0} frame(s) it had accepted")]
+    JcanTxDropped(usize),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

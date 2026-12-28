@@ -429,8 +429,10 @@ fn reports_dropped_frames_once() {
     fake.event(&[0xff, 0xb0, 1, 0]);
     assert_eq!(bus.recv(Duration::ZERO).unwrap().unwrap().id, 1);
     std::thread::sleep(Duration::from_millis(350));
-    let error = bus.recv(Duration::ZERO).unwrap_err();
-    assert!(error.to_string().contains("dropped 1 frame"), "{error}");
+    assert!(matches!(
+        bus.recv(Duration::ZERO),
+        Err(XcanError::JcanTxDropped(1))
+    ));
     assert_eq!(bus.recv(Duration::ZERO).unwrap(), None);
 }
 
