@@ -18,16 +18,17 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 const SEND_POLL: Duration = Duration::from_millis(1);
 /// The device reports sent frames every 100 ms while it is sending.
 const DONE_FRESH: Duration = Duration::from_millis(150);
+const OTHER_TRAFFIC_RECENT: Duration = Duration::from_millis(5);
 /// Without a report for this long, accepted frames are not on their way to the bus.
 const DONE_OVERDUE: Duration = Duration::from_millis(300);
 
 /// A running CAN channel on a JCAN adapter.
 ///
-/// The device drops frames once its queue of three is full, yet reports success, so
-/// [`CanBus::send`] paces itself: it follows the device's reports of sent frames and, between
-/// them, estimates when the queue drains. While frames from other nodes arrive, the device also
-/// loses a sent one now and then, even with an empty queue. Once sending has paused,
-/// [`CanBus::recv`] returns an error with the number of lost frames.
+/// The device reports success even if its three-frame transmit queue is full. [`CanBus::send`]
+/// follows transmit reports and estimates when the queue drains between reports. Recent traffic
+/// from other nodes requires an empty estimated queue because unreported traffic can delay it.
+/// Rare residual loss has been observed without a confirmed cause. After sending pauses,
+/// [`CanBus::recv`] reports the number of accepted frames that never came back as sent.
 ///
 /// A sent frame comes back as [`FrameDirection::TxEcho`] when the device reports it, up to 100 ms
 /// after it was on the bus. The device only counts sent frames, so after a loss echoes are off by
@@ -48,6 +49,7 @@ pub struct JcanBus<B: BulkTransport> {
     drains_at: VecDeque<Instant>,
     last_sent: Option<Instant>,
     last_done: Option<Instant>,
+    last_other_traffic: Option<Instant>,
     /// A bus error was seen since the last report of sent frames.
     disturbed: bool,
     backlog: VecDeque<CanFrame>,
@@ -77,6 +79,7 @@ impl<B: BulkTransport> JcanBus<B> {
             drains_at: VecDeque::new(),
             last_sent: None,
             last_done: None,
+            last_other_traffic: None,
             disturbed: false,
             backlog: VecDeque::new(),
         };
@@ -195,6 +198,7 @@ impl<B: BulkTransport> JcanBus<B> {
     fn handle(&mut self, event: Event) {
         match event {
             Event::Frame(frame) => {
+                self.last_other_traffic = Some(Instant::now());
                 // While this frame was on the bus, ours had to wait.
                 let busy = Duration::from_nanos(jcan::max_frame_ns(&frame, &self.config));
                 for drains_at in &mut self.drains_at {
@@ -248,11 +252,17 @@ impl<B: BulkTransport> JcanBus<B> {
         while self.drains_at.front().is_some_and(|&at| at <= now) {
             self.drains_at.pop_front();
         }
+        let queue_limit = if self
+            .last_other_traffic
+            .is_some_and(|last| now - last < OTHER_TRAFFIC_RECENT)
+        {
+            1
+        } else {
+            TX_QUEUE_LEN
+        };
         !self.disturbed
-            && self
-                .last_done
-                .is_some_and(|done| done.elapsed() < DONE_FRESH)
-            && self.drains_at.len() < TX_QUEUE_LEN
+            && self.last_done.is_some_and(|done| now - done < DONE_FRESH)
+            && self.drains_at.len() < queue_limit
     }
 
     /// Report accepted frames that can no longer be in the device's queue.
@@ -336,6 +346,7 @@ impl<B: BulkTransport> CanBus for JcanBus<B> {
         self.drains_at.clear();
         self.last_sent = None;
         self.last_done = None;
+        self.last_other_traffic = None;
         self.disturbed = false;
         self.backlog.clear();
         self.execute(jcan::MODULE_CAN, jcan::CAN_STOP, &[])

@@ -207,6 +207,7 @@ struct Device {
     reject: bool,
     replies: VecDeque<Vec<u8>>,
     events: VecDeque<Vec<u8>>,
+    event_on_wait: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -259,6 +260,13 @@ impl Fake {
 impl BulkTransport for Fake {
     fn bulk_in(&self, buf: &mut [u8], timeout: Duration) -> Result<usize> {
         let mut device = self.device();
+        if self.events
+            && device.events.is_empty()
+            && !timeout.is_zero()
+            && let Some(event) = device.event_on_wait.take()
+        {
+            device.events.push_back(event);
+        }
         let queue = if self.events {
             &mut device.events
         } else {
@@ -417,6 +425,44 @@ fn never_overfills_the_queue_without_acknowledgement() {
     // A node appears: all three go out and there is room again.
     fake.event(&[0xff, 0xb0, 3, 0]);
     bus.send(&frame(4, &[])).unwrap();
+}
+
+#[test]
+fn recent_peer_traffic_requires_an_empty_estimate_beyond_three_in_flight() {
+    for peer_traffic in [false, true] {
+        let fake = Fake::new();
+        let modes = CanModeFlags {
+            fd: true,
+            ..CanModeFlags::default()
+        };
+        // A slow nominal bitrate leaves a long non-BRS frame in the estimate during the test.
+        let config = jcan::channel_config(50_000, Some(2_000_000), 800, modes).unwrap();
+        let events = Fake {
+            events: true,
+            ..fake.clone()
+        };
+        let mut bus = JcanBus::start(fake.clone(), events, config, true).unwrap();
+        bus.send(&frame(1, &[])).unwrap();
+        fake.device().acknowledge = false;
+        bus.send(&frame(2, &[])).unwrap();
+        bus.send(&frame(3, &[])).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        bus.send(&CanFrame {
+            fd: true,
+            ..frame(4, &[0; 64])
+        })
+        .unwrap();
+        if peer_traffic {
+            fake.device().events.push_back(hex(CLASSIC));
+        }
+        fake.device().event_on_wait = Some(hex(ONE_DONE));
+
+        // Three sends are unreported, but only the last is still in the queue estimate.
+        bus.send(&frame(5, &[])).unwrap();
+        let device = fake.device();
+        assert_eq!(device.sent.len(), 5);
+        assert_eq!(device.event_on_wait.is_none(), peer_traffic);
+    }
 }
 
 #[test]

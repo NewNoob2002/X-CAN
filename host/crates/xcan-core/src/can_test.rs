@@ -56,6 +56,11 @@ pub struct CanTestReport {
 }
 
 impl CanTestReport {
+    /// Allow up to one percent of accepted JCAN sends to be lost, with a one-frame minimum.
+    pub fn jcan_loss_limit(&self) -> usize {
+        (self.jcan_to_xcan.sent / 100).max(1)
+    }
+
     pub fn passed(&self) -> bool {
         let fwd = &self.xcan_to_jcan;
         let rev = &self.jcan_to_xcan;
@@ -64,9 +69,8 @@ impl CanTestReport {
         } else {
             rev.matched
         };
-        let tolerated_jcan_loss = (rev.sent / 100).max(1);
         received > 0
-            && self.jcan_tx_dropped <= tolerated_jcan_loss
+            && self.jcan_tx_dropped <= self.jcan_loss_limit()
             && fwd.lost == 0
             && fwd.mismatched == 0
             && rev.lost == 0
