@@ -282,8 +282,8 @@ impl BulkTransport for NusbBulkTransport {
             .checked_next_multiple_of(endpoint.max_packet_size())
             .filter(|&length| u32::try_from(length).is_ok())
             .ok_or_else(|| invalid_length(OPERATION, buf.len()))?;
-        let completion = bulk_transfer(&mut endpoint, Buffer::new(requested), timeout, OPERATION)?;
-        let payload = &completion.buffer[..];
+        let received = receive(&mut *endpoint, requested, timeout, OPERATION)?;
+        let payload = &received[..];
         let destination = buf.get_mut(..payload.len()).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -301,31 +301,83 @@ impl BulkTransport for NusbBulkTransport {
             .ep_out
             .lock()
             .map_err(|_| io::Error::other("bulk OUT endpoint lock poisoned"))?;
-        let completion = bulk_transfer(&mut endpoint, Buffer::from(data), timeout, OPERATION)?;
-        Ok(completion.actual_len)
+        transmit(&mut *endpoint, Buffer::from(data), timeout, OPERATION)
     }
 }
 
-fn bulk_transfer<Dir: EndpointDirection>(
-    endpoint: &mut Endpoint<Bulk, Dir>,
+/// The endpoint operations used by bulk transfers, so timeouts can be tested without hardware.
+trait BulkQueue {
+    fn pending(&self) -> usize;
+    fn submit(&mut self, buffer: Buffer);
+    fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion>;
+    fn cancel_all(&mut self);
+}
+
+impl<Dir: EndpointDirection> BulkQueue for Endpoint<Bulk, Dir> {
+    fn pending(&self) -> usize {
+        Endpoint::pending(self)
+    }
+
+    fn submit(&mut self, buffer: Buffer) {
+        Endpoint::submit(self, buffer);
+    }
+
+    fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
+        Endpoint::wait_next_complete(self, timeout)
+    }
+
+    fn cancel_all(&mut self) {
+        Endpoint::cancel_all(self);
+    }
+}
+
+/// Receive one transfer. On timeout it stays queued for the next call: cancelling it could
+/// discard data that arrives at the same moment. Dropping the endpoint cancels it.
+fn receive(
+    queue: &mut impl BulkQueue,
+    requested: usize,
+    timeout: Duration,
+    operation: &str,
+) -> Result<Buffer> {
+    if queue.pending() == 0 {
+        queue.submit(Buffer::new(requested));
+    }
+    let completion = queue
+        .wait_next_complete(timeout)
+        .ok_or_else(|| timeout_error(operation))?;
+    completion
+        .into_result()
+        .map_err(|error| map_transfer_error(operation, error))
+}
+
+/// Send one transfer. On timeout it is cancelled, and any bytes the device already accepted
+/// are reported as sent, so the caller does not blindly resend them.
+fn transmit(
+    queue: &mut impl BulkQueue,
     buffer: Buffer,
     timeout: Duration,
     operation: &str,
-) -> Result<Completion> {
-    endpoint.submit(buffer);
-    if let Some(completion) = endpoint.wait_next_complete(timeout) {
-        completion
+) -> Result<usize> {
+    queue.submit(buffer);
+    if let Some(completion) = queue.wait_next_complete(timeout) {
+        return completion
             .status
-            .map_err(|error| map_transfer_error(operation, error))?;
-        return Ok(completion);
+            .map(|()| completion.actual_len)
+            .map_err(|error| map_transfer_error(operation, error));
     }
 
     // Cancellation is asynchronous. Consume the completion before reusing the endpoint.
-    endpoint.cancel_all();
-    while endpoint.pending() != 0 {
-        let _ = endpoint.wait_next_complete(Duration::from_secs(1));
+    queue.cancel_all();
+    let completion = loop {
+        if let Some(completion) = queue.wait_next_complete(Duration::from_secs(1)) {
+            break completion;
+        }
+    };
+    match completion.status {
+        Err(TransferError::Cancelled) if completion.actual_len > 0 => Ok(completion.actual_len),
+        Err(error) => Err(map_transfer_error(operation, error)),
+        Ok(()) => Ok(completion.actual_len),
     }
-    Err(timeout_error(operation))
 }
 
 fn invalid_length(operation: &str, length: usize) -> XcanError {
@@ -393,6 +445,98 @@ fn map_transfer_error(operation: &str, error: TransferError) -> XcanError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Times out once, then yields `completion` for the same transfer.
+    struct LateQueue {
+        completion: Option<Completion>,
+        pending: usize,
+        submitted: usize,
+        cancelled: bool,
+        timed_out: bool,
+    }
+
+    impl LateQueue {
+        fn new(
+            data: &[u8],
+            actual_len: usize,
+            status: std::result::Result<(), TransferError>,
+        ) -> Self {
+            Self {
+                completion: Some(Completion {
+                    buffer: Buffer::from(data),
+                    actual_len,
+                    status,
+                }),
+                pending: 0,
+                submitted: 0,
+                cancelled: false,
+                timed_out: false,
+            }
+        }
+    }
+
+    impl BulkQueue for LateQueue {
+        fn pending(&self) -> usize {
+            self.pending
+        }
+
+        fn submit(&mut self, _buffer: Buffer) {
+            self.pending += 1;
+            self.submitted += 1;
+        }
+
+        fn wait_next_complete(&mut self, _timeout: Duration) -> Option<Completion> {
+            assert_ne!(self.pending, 0, "nusb panics when nothing is pending");
+            if !std::mem::replace(&mut self.timed_out, true) {
+                return None;
+            }
+            self.pending -= 1;
+            self.completion.take()
+        }
+
+        fn cancel_all(&mut self) {
+            self.cancelled = true;
+        }
+    }
+
+    #[test]
+    fn receive_timeout_keeps_the_transfer_for_the_next_call() {
+        let mut queue = LateQueue::new(&[1, 2, 3], 3, Ok(()));
+        let first = receive(&mut queue, 64, Duration::ZERO, "bulk IN");
+        assert!(matches!(first, Err(XcanError::Timeout { .. })));
+        assert!(!queue.cancelled);
+
+        let second = receive(&mut queue, 64, Duration::ZERO, "bulk IN").unwrap();
+        assert_eq!(&second[..], &[1, 2, 3]);
+        assert_eq!((queue.submitted, queue.pending), (1, 0));
+    }
+
+    #[test]
+    fn transmit_timeout_reports_bytes_already_sent() {
+        let send = |actual_len, status| {
+            let mut queue = LateQueue::new(&[0; 76], actual_len, status);
+            let result = transmit(
+                &mut queue,
+                Buffer::from(vec![0; 76]),
+                Duration::ZERO,
+                "bulk OUT",
+            );
+            assert!(queue.cancelled);
+            assert_eq!(queue.pending, 0);
+            result
+        };
+        // Completed just before the cancellation took effect.
+        assert_eq!(send(76, Ok(())).unwrap(), 76);
+        assert_eq!(send(64, Err(TransferError::Cancelled)).unwrap(), 64);
+        assert!(matches!(
+            send(0, Err(TransferError::Cancelled)),
+            Err(XcanError::Timeout { .. })
+        ));
+        assert!(matches!(
+            send(0, Err(TransferError::Disconnected)),
+            Err(XcanError::Disconnected { .. })
+        ));
+    }
 
     #[test]
     fn maps_transfer_timeout_stall_and_disconnect() {

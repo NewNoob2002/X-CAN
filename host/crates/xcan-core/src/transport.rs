@@ -45,7 +45,11 @@ pub trait ControlTransport: Send {
 
 /// Bulk endpoint transport for user-space `gs_usb` CAN data transfers.
 pub trait BulkTransport: Send {
+    /// Receive one transfer. After a timeout the request stays queued, so data arriving later is
+    /// returned by the next call; keep `buf` large enough for any frame on every call.
     fn bulk_in(&self, buf: &mut [u8], timeout: Duration) -> Result<usize>;
+    /// Send one transfer and return the bytes sent, which can be fewer than `data.len()` when the
+    /// timeout interrupts it. On a timeout error no bytes were reported sent.
     fn bulk_out(&self, data: &[u8], timeout: Duration) -> Result<usize>;
 }
 
