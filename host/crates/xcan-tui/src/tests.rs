@@ -239,6 +239,29 @@ fn inject_can_option_starts_channel_and_stops_it_after_cancel_and_lock() {
 }
 
 #[test]
+fn inject_already_cancelled_leaves_can_and_injection_untouched() {
+    let bench = InjectionBench(Arc::new(Mutex::new(Vec::new())));
+    let request = InjectStartRequest {
+        mode: InjectMode::Immediate,
+        count: 1,
+        width_ns: 1_000,
+        delay_ns: 0,
+    };
+    let config = gs_usb::xcan_channel_config(500_000, None, 875, CanModeFlags::default()).unwrap();
+    let error = inject_on_device(
+        &bench,
+        &request,
+        5,
+        Some(config),
+        |_| panic!("cancelled task started CAN"),
+        || true,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "fault injection cancelled");
+    assert_eq!(*bench.0.lock().unwrap(), [] as [u8; 0]);
+}
+
+#[test]
 fn inject_with_stopped_can_suggests_start_option() {
     let bench = InjectionBench(Arc::new(Mutex::new(Vec::new())));
     let request = InjectStartRequest {

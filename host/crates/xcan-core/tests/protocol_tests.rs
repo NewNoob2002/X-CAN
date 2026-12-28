@@ -692,7 +692,7 @@ impl ControlTransport for FakeAppTransport {
     }
 
     fn serial(&self) -> &'static str {
-        "89ABCDEF0123456700000001"
+        "FAKE-XCAN"
     }
 
     fn control_in(
@@ -1287,7 +1287,7 @@ impl ControlTransport for FakeBootTransport {
     }
 
     fn serial(&self) -> &'static str {
-        "89ABCDEF0123456700000001"
+        "FAKE-XCAN"
     }
 
     fn control_in(
@@ -1615,7 +1615,7 @@ fn maintenance_flashes_from_app_and_reopens_both_mode_interfaces() {
     let mut progress = Vec::new();
     let result = flash(
         &discovery,
-        Some("89abcdef0123456700000001"),
+        Some("fake-xcan"),
         &image,
         false,
         &mut |done, total| progress.push((done, total)),
@@ -1674,7 +1674,7 @@ fn maintenance_rejects_bad_image_before_discovery() {
     let protected_at = 721 - PROTECTED_TLVS.len() - 88;
     let unprotected_at = protected_at + PROTECTED_TLVS.len();
     let mut trailing = image.clone();
-    trailing.push(0xff);
+    trailing.extend_from_slice(&[0xff, 0x00, 0xff]);
     let mut bad_images = vec![image[..image.len() - 16].to_vec(), trailing];
     for offset in [
         HEADER_SIZE,        // payload bit flip
@@ -1702,6 +1702,15 @@ fn maintenance_rejects_bad_image_before_discovery() {
     let state = discovery.state.lock().unwrap();
     assert_eq!(state.scans, 0);
     assert_eq!(state.opens, [] as [DeviceMode; 0]);
+}
+
+#[test]
+fn maintenance_flashes_an_image_with_erased_padding_after_its_tlvs() {
+    let discovery = FakeDiscovery::new(DeviceMode::Boot);
+    let mut image = make_image_with_tlvs(721, &PROTECTED_TLVS);
+    image.extend_from_slice(&[0xff; 43]);
+    flash(&discovery, None, &image, true, &mut |_, _| {}).unwrap();
+    assert_eq!(discovery.boot.state.lock().unwrap().received, image);
 }
 
 #[test]

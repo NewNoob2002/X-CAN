@@ -346,12 +346,21 @@ fn validate_image_tlvs(protected: &[u8], unprotected: &[u8], signed: &[u8]) -> R
                 "invalid {name} image TLV info header"
             )));
         }
-        if usize::from(read_le_u16(section, 2)) != section.len() {
+        let total = usize::from(read_le_u16(section, 2));
+        if !(TLV_HEADER_LEN..=section.len()).contains(&total)
+            || (is_protected && total != section.len())
+        {
             return Err(XcanError::InvalidArgument(format!(
-                "{name} image TLV total does not match its length"
+                "invalid {name} image TLV total"
             )));
         }
-        let mut records = &section[TLV_HEADER_LEN..];
+        // MCUboot stops at the declared TLV end. Only erased flash bytes may follow it in a file.
+        if section[total..].iter().any(|&byte| byte != 0xff) {
+            return Err(XcanError::InvalidArgument(
+                "non-0xFF padding after the image TLVs".into(),
+            ));
+        }
+        let mut records = &section[TLV_HEADER_LEN..total];
         while !records.is_empty() {
             if records.len() < TLV_HEADER_LEN {
                 return Err(XcanError::InvalidArgument(format!(

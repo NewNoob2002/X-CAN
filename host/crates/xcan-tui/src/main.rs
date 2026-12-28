@@ -383,6 +383,9 @@ fn inject_on_device(
     start_can: impl FnOnce(CanChannelConfig) -> xcan_core::Result<Box<dyn CanBus>>,
     cancelled: impl Fn() -> bool,
 ) -> CliResult {
+    if cancelled() {
+        return Err(XcanError::InjectionCancelled.into());
+    }
     let mut can = config.map(start_can).transpose()?;
     let client = ControlClient::new(device);
     let task = client.run_inject_task_cancellable(
@@ -480,6 +483,14 @@ fn can_test(discovery: NusbDiscovery, serial: Option<&str>, args: &CanTestArgs) 
     );
     xcan_stop.map_err(|error| format!("stopping X-CAN: {error}"))?;
     jcan_stop.map_err(|error| format!("stopping JCAN: {error}"))?;
+    let limit = report.jcan_loss_limit();
+    if report.jcan_tx_dropped > limit {
+        return Err(format!(
+            "CAN test failed: JCAN transmit losses ({}) exceeded the 1% limit ({limit} frames)",
+            report.jcan_tx_dropped
+        )
+        .into());
+    }
     if !report.passed() {
         return Err("CAN test failed (see frame and adapter counts above)".into());
     }
