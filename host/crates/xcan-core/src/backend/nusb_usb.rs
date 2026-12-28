@@ -35,10 +35,10 @@ fn select<'a, T>(
         serial.is_none_or(|serial| descriptor(device).serial.eq_ignore_ascii_case(serial))
     });
     let first = matches.next();
-    if let Some(device) = first {
-        if matches.next().is_none() {
-            return Ok(device);
-        }
+    if let Some(device) = first
+        && matches.next().is_none()
+    {
+        return Ok(device);
     }
 
     let available = devices
