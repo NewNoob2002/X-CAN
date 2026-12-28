@@ -47,6 +47,18 @@ pub enum XcanError {
     #[error("JCAN dropped {0} frame(s) it had accepted")]
     JcanTxDropped(usize),
 
+    #[error("CAN channel is stopped")]
+    CanStopped,
+
+    #[error("fault injection cancelled")]
+    InjectionCancelled,
+
+    #[error("failed to re-lock fault injection: {0}")]
+    InjectionLock(Box<Self>),
+
+    #[error("{task}; also failed to re-lock fault injection: {lock}")]
+    InjectionAndLock { task: Box<Self>, lock: Box<Self> },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

@@ -17,12 +17,14 @@ repository = "https://github.com/NewNoob2002/X-CAN"
 xcan-core = { path = "crates/xcan-core" }
 nusb = "0.2.11"
 crc32fast = "1.4.2"
+sha2 = "0.10.9"
 thiserror = "2.0.12"
 rust_decimal = "1.37.1"
 socketcan = "4.0.0"
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 clap = { version = "4.5.32", features = ["derive"] }
+ctrlc = { version = "3.5.4", features = ["termination"] }
 gpui = "=0.3.0"
 gpui-component = "1.1.0"
 

@@ -1,10 +1,12 @@
 //! Integration tests for `xcan-core` pure protocol codecs, state machines, and stream utilities.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use xcan_core::maintenance::{ConfigPatch, flash, open_selected, switch_mode};
+use sha2::{Digest, Sha256};
+use xcan_core::maintenance::{ConfigPatch, flash, open_selected, select_app, switch_mode};
 use xcan_core::protocol::boot::{
     self, APP_CAPACITY, BLOCK_SIZE, BOOT_CONFIG_LEN, BOOT_INFO_LEN, BOOT_STATUS_LEN, BootClient,
     HEADER_SIZE, IMAGE_MAGIC,
@@ -722,6 +724,16 @@ impl ControlTransport for FakeAppTransport {
                 buf.truncate(length);
                 Ok(buf)
             }
+            control::REQ_GET_STATUS => {
+                let mut buf = vec![0u8; APP_STATUS_LEN];
+                buf[6] = if st.can_started {
+                    CanState::ErrorActive as u8
+                } else {
+                    CanState::Stopped as u8
+                };
+                buf.truncate(length);
+                Ok(buf)
+            }
             control::REQ_INJECT_STATUS => {
                 if let Some(step) = st.status_script.pop_front() {
                     let next = step.map_err(|f| fault_to_error(f, "INJECT_STATUS"))?;
@@ -824,6 +836,7 @@ impl ControlTransport for FakeAppTransport {
                 Ok(())
             }
             control::REQ_INJECT_LOCK => {
+                st.status_script.clear();
                 st.inject_state = InjectState::Locked;
                 st.lock_reason = InjectLockReason::Host;
                 st.remaining = 0;
@@ -872,7 +885,7 @@ fn inject_guard_explicit_lock_and_drop_auto_lock() {
 }
 
 #[test]
-fn control_client_run_inject_task_normal_retry_and_error_paths() {
+fn injection_retries_status_timeout_and_returns_status_after_lock() {
     let pulse = InjectStartRequest {
         mode: InjectMode::Immediate,
         count: 1,
@@ -880,7 +893,6 @@ fn control_client_run_inject_task_normal_retry_and_error_paths() {
         delay_ns: 0,
     };
 
-    // 1. Normal completion with read-only INJECT_STATUS timeout retry.
     let dev = FakeAppTransport::new(DeviceMode::App, 0x07);
     dev.push_status_step(Err(ControlFault::Timeout));
     dev.push_status_step(Ok(InjectStatus {
@@ -900,9 +912,26 @@ fn control_client_run_inject_task_normal_retry_and_error_paths() {
         .expect("inject task should succeed after transient status timeout");
     assert_eq!(result.injected, 1);
     assert_eq!(result.last_ns, 2_528);
-    assert_eq!(dev.requests().last().unwrap().0, control::REQ_INJECT_LOCK);
+    assert_eq!(result.state, InjectState::Locked);
+    assert_eq!(result.lock_reason, InjectLockReason::Host);
+    let requests = dev.requests();
+    let last = &requests[requests.len() - 2..];
+    assert_eq!(
+        (last[0].0, last[1].0),
+        (control::REQ_INJECT_LOCK, control::REQ_INJECT_STATUS)
+    );
+}
 
-    // 2. INJECT_START STALL still auto-locks via InjectGuard drop.
+#[test]
+fn injection_relocks_after_task_errors() {
+    let pulse = InjectStartRequest {
+        mode: InjectMode::Immediate,
+        count: 1,
+        width_ns: 2_500,
+        delay_ns: 0,
+    };
+
+    // An INJECT_START STALL still sends INJECT_LOCK.
     let dev_stall = FakeAppTransport::new(DeviceMode::App, 0x07);
     dev_stall.push_fault(control::REQ_INJECT_START, ControlFault::Stall);
     let err = ControlClient::new(&dev_stall)
@@ -914,7 +943,7 @@ fn control_client_run_inject_task_normal_retry_and_error_paths() {
         control::REQ_INJECT_LOCK
     );
 
-    // 3. Driver rejected start (lock_reason = 4) returns error and sends lock.
+    // Driver rejected start (lock_reason = 4) returns error and sends lock.
     let dev_reject = FakeAppTransport::new(DeviceMode::App, 0x07);
     dev_reject.push_status_step(Ok(InjectStatus {
         state: InjectState::Locked,
@@ -936,7 +965,7 @@ fn control_client_run_inject_task_normal_retry_and_error_paths() {
         control::REQ_INJECT_LOCK
     );
 
-    // 4. Unsupported capability and Boot mode rejected without unlocking.
+    // Unsupported capability and Boot mode rejected without unlocking.
     let dev_nocap = FakeAppTransport::new(DeviceMode::App, AppCapabilities::CAN_DIAG);
     assert!(matches!(
         ControlClient::new(&dev_nocap).run_inject_task(&pulse, 5, Duration::ZERO),
@@ -958,7 +987,7 @@ fn control_client_run_inject_task_normal_retry_and_error_paths() {
         })
     ));
 
-    // 5. Polling deadline timeout (1s) returns Timeout and guarantees INJECT_LOCK.
+    // Polling past the deadline returns Timeout and sends INJECT_LOCK.
     let dev_timeout = FakeAppTransport::new(DeviceMode::App, 0x07);
     dev_timeout.push_status_step(Ok(InjectStatus {
         state: InjectState::Running,
@@ -1001,17 +1030,105 @@ fn injection_relocks_when_unlock_times_out() {
     );
 }
 
+#[test]
+fn injection_checks_can_state_before_unlock() {
+    let device = FakeAppTransport::new(DeviceMode::App, 0x07);
+    device.state.lock().unwrap().can_started = false;
+    let pulse = InjectStartRequest {
+        mode: InjectMode::Immediate,
+        count: 1,
+        width_ns: 2_500,
+        delay_ns: 0,
+    };
+    assert!(matches!(
+        ControlClient::new(&device).run_inject_task(&pulse, 5, Duration::ZERO),
+        Err(XcanError::CanStopped)
+    ));
+    let requests: Vec<_> = device.requests().iter().map(|entry| entry.0).collect();
+    assert_eq!(requests, [control::REQ_GET_INFO, control::REQ_GET_STATUS]);
+}
+
+#[test]
+fn running_injection_cancels_and_locks() {
+    let device = FakeAppTransport::new(DeviceMode::App, 0x07);
+    let client = ControlClient::new(&device);
+    let pulse = InjectStartRequest {
+        mode: InjectMode::FrameSync,
+        count: 2,
+        width_ns: 2_500,
+        delay_ns: 0,
+    };
+    let polls = Cell::new(0);
+    let outcome = client.run_inject_task_cancellable(&pulse, 5, Duration::ZERO, || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 4
+    });
+    assert!(matches!(outcome, Err(XcanError::InjectionCancelled)));
+    let requests: Vec<_> = device.requests().iter().map(|entry| entry.0).collect();
+    assert!(requests.ends_with(&[
+        control::REQ_INJECT_START,
+        control::REQ_INJECT_STATUS,
+        control::REQ_INJECT_LOCK
+    ]));
+    let status = client.inject_status().unwrap();
+    assert_eq!(status.state, InjectState::Locked);
+    assert_eq!(status.lock_reason, InjectLockReason::Host);
+}
+
+#[test]
+fn injection_reports_both_task_and_lock_failures() {
+    let device = FakeAppTransport::new(DeviceMode::App, 0x07);
+    device.push_fault(control::REQ_INJECT_STATUS, ControlFault::Stall);
+    device.push_fault(control::REQ_INJECT_LOCK, ControlFault::Disconnect);
+    let pulse = InjectStartRequest {
+        mode: InjectMode::Immediate,
+        count: 1,
+        width_ns: 2_500,
+        delay_ns: 0,
+    };
+    let error = ControlClient::new(&device)
+        .run_inject_task(&pulse, 5, Duration::ZERO)
+        .unwrap_err();
+    assert!(matches!(error, XcanError::InjectionAndLock { task, lock }
+        if matches!(*task, XcanError::Stall { .. }) && matches!(*lock, XcanError::Disconnected { .. })));
+    assert_eq!(
+        device.requests().last().unwrap().0,
+        control::REQ_INJECT_LOCK
+    );
+}
+
 // ============================================================================
 // Fake Boot ControlTransport for BootClient upgrade, retry, and config tests
 // ============================================================================
 
 fn make_signed_image(size: usize) -> Vec<u8> {
-    let mut data = vec![0xF1u8; size];
-    let image_size = u32::try_from(size - HEADER_SIZE - 4).unwrap();
+    make_image_with_tlvs(size, &[])
+}
+
+const PROTECTED_TLVS: [u8; 12] = [0x08, 0x69, 12, 0, 0x50, 0, 4, 0, 1, 0, 0, 0];
+
+fn make_image_with_tlvs(size: usize, protected: &[u8]) -> Vec<u8> {
+    // The fake Boot checks CRC, so only the layout and image digest need to be real.
+    let signature = [0x30, 6, 2, 1, 1, 2, 1, 1];
+    let unprotected_size = 4 + 3 * 4 + 32 + 32 + signature.len();
+    let payload_end = size - protected.len() - unprotected_size;
+    let image_size = (payload_end - HEADER_SIZE) as u32;
+    let mut data = vec![0xF1u8; payload_end];
     data[0..4].copy_from_slice(&IMAGE_MAGIC.to_le_bytes());
     data[8..10].copy_from_slice(&(HEADER_SIZE as u16).to_le_bytes());
-    data[10..12].copy_from_slice(&0u16.to_le_bytes());
+    data[10..12].copy_from_slice(&(protected.len() as u16).to_le_bytes());
     data[12..16].copy_from_slice(&image_size.to_le_bytes());
+    data[16..20].fill(0);
+    data.extend_from_slice(protected);
+    let digest = Sha256::digest(&data);
+    data.extend_from_slice(&[0x07, 0x69]);
+    data.extend_from_slice(&(unprotected_size as u16).to_le_bytes());
+    data.extend_from_slice(&[0x10, 0, 32, 0]);
+    data.extend_from_slice(&digest);
+    data.extend_from_slice(&[0x01, 0, 32, 0]);
+    data.extend_from_slice(&[0x2A; 32]);
+    data.extend_from_slice(&[0x22, 0, signature.len() as u8, 0]);
+    data.extend_from_slice(&signature);
     data
 }
 
@@ -1344,6 +1461,7 @@ impl ControlTransport for FakeBootTransport {
 struct MaintenanceState {
     mode: DeviceMode,
     claimed: bool,
+    reboot_read_error: Option<XcanError>,
     open_errors: VecDeque<XcanError>,
     opens: Vec<DeviceMode>,
     scans: usize,
@@ -1363,6 +1481,7 @@ impl FakeDiscovery {
             state: Arc::new(Mutex::new(MaintenanceState {
                 mode,
                 claimed: false,
+                reboot_read_error: None,
                 open_errors: VecDeque::new(),
                 opens: Vec::new(),
                 scans: 0,
@@ -1445,7 +1564,11 @@ impl ControlTransport for MaintenanceDevice {
             .transport()
             .control_in(interface, request, value, length, timeout);
         if self.mode == DeviceMode::Boot && matches!(result, Err(XcanError::Disconnected { .. })) {
-            self.state.lock().unwrap().mode = DeviceMode::App;
+            let mut state = self.state.lock().unwrap();
+            state.mode = DeviceMode::App;
+            if let Some(error) = state.reboot_read_error.take() {
+                return Err(error);
+            }
         }
         result
     }
@@ -1488,7 +1611,7 @@ impl Drop for MaintenanceDevice {
 #[test]
 fn maintenance_flashes_from_app_and_reopens_both_mode_interfaces() {
     let discovery = FakeDiscovery::new(DeviceMode::App);
-    let image = make_signed_image(721);
+    let image = make_image_with_tlvs(721, &PROTECTED_TLVS);
     let mut progress = Vec::new();
     let result = flash(
         &discovery,
@@ -1547,17 +1670,111 @@ fn maintenance_recovers_an_incomplete_app_directly_from_boot() {
 #[test]
 fn maintenance_rejects_bad_image_before_discovery() {
     let discovery = FakeDiscovery::new(DeviceMode::App);
-    let result = flash(
-        &discovery,
-        None,
-        &make_signed_image(600)[..599],
-        false,
-        &mut |_, _| panic!(),
-    );
-    assert!(matches!(result, Err(XcanError::InvalidArgument(_))));
+    let image = make_image_with_tlvs(721, &PROTECTED_TLVS);
+    let protected_at = 721 - PROTECTED_TLVS.len() - 88;
+    let unprotected_at = protected_at + PROTECTED_TLVS.len();
+    let mut trailing = image.clone();
+    trailing.push(0xff);
+    let mut bad_images = vec![image[..image.len() - 16].to_vec(), trailing];
+    for offset in [
+        HEADER_SIZE,        // payload bit flip
+        protected_at,       // protected TLV info magic
+        protected_at + 2,   // protected total disagrees with the image header
+        protected_at + 6,   // protected record crosses the section boundary
+        protected_at + 8,   // protected value is covered by SHA-256
+        unprotected_at,     // unprotected TLV info magic
+        unprotected_at + 8, // SHA-256 TLV value
+        image.len() - 12,   // ECDSA signature TLV type
+        image.len() - 10,   // ECDSA TLV extends beyond the file
+    ] {
+        let mut corrupt = image.clone();
+        corrupt[offset] ^= 0x80;
+        bad_images.push(corrupt);
+    }
+    for data in bad_images {
+        assert!(matches!(
+            flash(&discovery, None, &data, false, &mut |_, _| panic!(
+                "unexpected upload"
+            )),
+            Err(XcanError::InvalidArgument(_))
+        ));
+    }
     let state = discovery.state.lock().unwrap();
     assert_eq!(state.scans, 0);
     assert_eq!(state.opens, [] as [DeviceMode; 0]);
+}
+
+#[test]
+fn maintenance_reboot_verifies_reenumeration_after_boot_status_stall_or_io_error() {
+    for error in [
+        XcanError::Stall {
+            operation: "control IN".into(),
+        },
+        XcanError::Io(std::io::Error::from(std::io::ErrorKind::NotConnected)),
+        XcanError::Timeout {
+            operation: "control IN".into(),
+        },
+    ] {
+        let discovery = FakeDiscovery::new(DeviceMode::Boot);
+        discovery.state.lock().unwrap().reboot_read_error = Some(error);
+        let boot = open_selected(&discovery, None).unwrap();
+        let app = switch_mode(&discovery, boot, DeviceMode::App).unwrap();
+        assert_eq!(app.mode(), DeviceMode::App);
+        assert!(ControlClient::new(&*app).get_info().is_ok());
+    }
+}
+
+#[test]
+fn maintenance_preserves_explicit_mode_switch_rejections() {
+    let discovery = FakeDiscovery::new(DeviceMode::Boot);
+    discovery
+        .boot
+        .state
+        .lock()
+        .unwrap()
+        .status_errors
+        .insert(boot::REQ_REBOOT, 5);
+    let boot = open_selected(&discovery, None).unwrap();
+    assert!(matches!(
+        switch_mode(&discovery, boot, DeviceMode::App),
+        Err(XcanError::BootError { code: 5, .. })
+    ));
+    discovery.boot.fail(boot::REQ_REBOOT, 0, BootFault::Stall);
+    let boot = open_selected(&discovery, None).unwrap();
+    assert!(matches!(
+        switch_mode(&discovery, boot, DeviceMode::App),
+        Err(XcanError::Stall { .. })
+    ));
+
+    let discovery = FakeDiscovery::new(DeviceMode::App);
+    discovery
+        .app
+        .push_fault(control::REQ_ENTER_BOOT, ControlFault::Stall);
+    let app = open_selected(&discovery, None).unwrap();
+    assert!(matches!(
+        switch_mode(&discovery, app, DeviceMode::Boot),
+        Err(XcanError::Stall { .. })
+    ));
+}
+
+#[test]
+fn selecting_an_app_reports_boot_mode_and_recovery_commands() {
+    let discovery = FakeDiscovery::new(DeviceMode::Boot);
+    for serial in [None, Some(discovery.boot.serial())] {
+        let error = select_app(&discovery, serial).unwrap_err().to_string();
+        for text in [
+            discovery.boot.serial(),
+            "Boot mode",
+            "xcan-tui reboot",
+            "flash",
+        ] {
+            assert!(error.contains(text), "{error}");
+        }
+    }
+    assert!(matches!(
+        select_app(&discovery, Some("absent")),
+        Err(XcanError::NotFound(_))
+    ));
 }
 
 #[test]

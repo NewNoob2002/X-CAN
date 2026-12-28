@@ -11,6 +11,7 @@ xcan-core.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 clap.workspace = true
+ctrlc.workspace = true
 
 [lints]
 workspace = true

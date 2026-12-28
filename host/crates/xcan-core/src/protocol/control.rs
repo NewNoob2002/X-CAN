@@ -547,17 +547,24 @@ impl<'a, T: ControlTransport + ?Sized> ControlClient<'a, T> {
         })
     }
 
-    /// Execute a full fault injection task safely:
-    /// 1. Validates request parameters and unlock duration before touching USB.
-    /// 2. Checks `GET_INFO` for App mode and `capabilities.supports_inject()`.
-    /// 3. Unlocks with an [`InjectGuard`], starts the task, and polls `INJECT_STATUS`
-    ///    within `unlock_seconds` (retrying read-only timeouts).
-    /// 4. Guarantees `INJECT_LOCK` on completion, timeout, or error.
+    /// Run an injection task and return the status read after re-locking.
     pub fn run_inject_task(
         &self,
         req: &InjectStartRequest,
         unlock_seconds: u16,
         poll_interval: Duration,
+    ) -> Result<InjectStatus> {
+        self.run_inject_task_cancellable(req, unlock_seconds, poll_interval, || false)
+    }
+
+    /// Run an injection task, checking `cancelled` before unlocking, before starting and while
+    /// waiting for completion. Once unlocking is attempted, all paths attempt to re-lock.
+    pub fn run_inject_task_cancellable(
+        &self,
+        req: &InjectStartRequest,
+        unlock_seconds: u16,
+        poll_interval: Duration,
+        cancelled: impl Fn() -> bool,
     ) -> Result<InjectStatus> {
         let _ = encode_inject_start(req)?;
         if !(UNLOCK_MIN_S..=UNLOCK_MAX_S).contains(&unlock_seconds) {
@@ -574,20 +581,62 @@ impl<'a, T: ControlTransport + ?Sized> ControlClient<'a, T> {
             ));
         }
 
+        if self.get_status()?.can_state == CanState::Stopped {
+            return Err(XcanError::CanStopped);
+        }
+        if cancelled() {
+            return Err(XcanError::InjectionCancelled);
+        }
+
+        // An unlock transfer can time out after the device has accepted it.
         let guard = InjectGuard {
             transport: self.transport,
             locked: false,
         };
-        // An unlock transfer can time out after the device has accepted it.
-        self.inject_unlock(unlock_seconds)?;
-        let deadline = Instant::now() + Duration::from_secs(u64::from(unlock_seconds));
+        let task = (|| {
+            self.inject_unlock(unlock_seconds)?;
+            let deadline = Instant::now() + Duration::from_secs(u64::from(unlock_seconds));
+            if cancelled() {
+                return Err(XcanError::InjectionCancelled);
+            }
+            self.inject_start(req)?;
+            self.wait_for_injection(req.count, deadline, poll_interval, &cancelled)
+        })();
+        match (task, guard.lock()) {
+            (Err(task), Err(lock)) => {
+                return Err(XcanError::InjectionAndLock {
+                    task: Box::new(task),
+                    lock: Box::new(lock),
+                });
+            }
+            (Err(task), Ok(())) => return Err(task),
+            (Ok(()), Err(lock)) => return Err(XcanError::InjectionLock(Box::new(lock))),
+            (Ok(()), Ok(())) => {}
+        }
 
-        self.inject_start(req)?;
+        let status = self.inject_status()?;
+        if status.state != InjectState::Locked {
+            return Err(XcanError::Protocol(format!(
+                "device reported {:?} after INJECT_LOCK",
+                status.state
+            )));
+        }
+        Ok(status)
+    }
 
-        let mut last_status: Option<InjectStatus> = None;
-        let mut timed_out = true;
+    fn wait_for_injection(
+        &self,
+        count: u16,
+        deadline: Instant,
+        poll_interval: Duration,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<()> {
+        let mut last_status = None;
 
         while Instant::now() < deadline {
+            if cancelled() {
+                return Err(XcanError::InjectionCancelled);
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let req_timeout = remaining
                 .min(DEFAULT_IN_TIMEOUT)
@@ -595,19 +644,15 @@ impl<'a, T: ControlTransport + ?Sized> ControlClient<'a, T> {
 
             match self.inject_status_with_timeout(req_timeout) {
                 Ok(status) => {
-                    last_status = Some(status);
                     if status.state != InjectState::Running {
-                        timed_out = false;
-                        break;
+                        return check_injection_complete(status);
                     }
+                    last_status = Some(status);
                 }
                 Err(XcanError::Timeout { .. }) => {
                     // INJECT_STATUS is read-only; retry within the unlock deadline.
                 }
-                Err(err) => {
-                    // Guard drops here and attempts best-effort INJECT_LOCK.
-                    return Err(err);
-                }
+                Err(err) => return Err(err),
             }
 
             let sleep_for = poll_interval.min(deadline.saturating_duration_since(Instant::now()));
@@ -616,47 +661,34 @@ impl<'a, T: ControlTransport + ?Sized> ControlClient<'a, T> {
             }
         }
 
-        let lock_result = guard.lock();
-
-        if timed_out {
-            let injected = last_status.map_or(0, |s| s.injected);
-            let remaining = last_status.map_or(req.count, |s| s.remaining);
-            return Err(XcanError::Timeout {
-                operation: format!(
-                    "waiting for fault injection completion (unlock limit {unlock_seconds}s, injected={injected}, remaining={remaining})"
-                ),
-            });
+        if cancelled() {
+            return Err(XcanError::InjectionCancelled);
         }
-
-        let status = last_status.ok_or_else(|| XcanError::Timeout {
-            operation: "INJECT_STATUS polling produced no status".to_string(),
-        })?;
-
-        if status.state == InjectState::Locked {
-            if status.lock_reason == InjectLockReason::DriverRejected {
-                return Err(XcanError::Protocol(format!(
-                    "driver rejected fault injection start (lock_reason=4, injected={}, remaining={})",
-                    status.injected, status.remaining
-                )));
-            }
-            if status.remaining > 0 {
-                return Err(XcanError::Protocol(format!(
-                    "device auto-locked before task completed (reason={:?}, injected={}, remaining={}, missed={})",
-                    status.lock_reason, status.injected, status.remaining, status.missed
-                )));
-            }
-        }
-
-        if status.remaining > 0 {
-            return Err(XcanError::Protocol(format!(
-                "fault injection finished with remaining count (injected={}, remaining={}, missed={})",
-                status.injected, status.remaining, status.missed
-            )));
-        }
-
-        lock_result?;
-        Ok(status)
+        let injected = last_status.map_or(0, |status| status.injected);
+        let remaining = last_status.map_or(count, |status| status.remaining);
+        Err(XcanError::Timeout {
+            operation: format!(
+                "waiting for fault injection completion (injected={injected}, remaining={remaining})"
+            ),
+        })
     }
+}
+
+fn check_injection_complete(status: InjectStatus) -> Result<()> {
+    if status.state == InjectState::Locked && status.lock_reason == InjectLockReason::DriverRejected
+    {
+        return Err(XcanError::Protocol(format!(
+            "driver rejected fault injection start (injected={}, remaining={})",
+            status.injected, status.remaining
+        )));
+    }
+    if status.remaining > 0 {
+        return Err(XcanError::Protocol(format!(
+            "fault injection ended with remaining frames (state={:?}, lock reason={:?}, injected={}, remaining={}, missed={})",
+            status.state, status.lock_reason, status.injected, status.remaining, status.missed
+        )));
+    }
+    Ok(())
 }
 
 /// RAII guard for an unlocked fault injection session.

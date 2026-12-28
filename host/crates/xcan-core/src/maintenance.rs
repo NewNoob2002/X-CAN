@@ -3,10 +3,11 @@
 use std::time::{Duration, Instant};
 
 use crate::backend::nusb_usb::select_device;
-use crate::protocol::boot::{BootClient, IDLE_TIMEOUT, check_signed_image};
+use crate::protocol::boot::{BootClient, IDLE_TIMEOUT, validate_signed_image};
 use crate::protocol::control::ControlClient;
 use crate::{
-    AppInfo, BootConfig, ControlTransport, DeviceDiscovery, DeviceMode, Result, XcanError,
+    AppInfo, BootConfig, ControlTransport, DeviceDescriptor, DeviceDiscovery, DeviceMode, Result,
+    XcanError,
 };
 
 pub const DEVICE_MODES: [DeviceMode; 2] = [DeviceMode::App, DeviceMode::Boot];
@@ -20,6 +21,25 @@ pub fn open_selected(
 ) -> Result<Box<dyn ControlTransport>> {
     let device = select_device(&discovery.scan(&DEVICE_MODES)?, serial)?;
     discovery.open_control(&device.serial, device.mode)
+}
+
+/// Select an App device while distinguishing Boot mode from a missing device.
+pub fn select_app(
+    discovery: &dyn DeviceDiscovery,
+    serial: Option<&str>,
+) -> Result<DeviceDescriptor> {
+    let mut devices = discovery.scan(&DEVICE_MODES)?;
+    if serial.is_none() && devices.iter().any(|device| device.mode == DeviceMode::App) {
+        devices.retain(|device| device.mode == DeviceMode::App);
+    }
+    let device = select_device(&devices, serial)?;
+    if device.mode == DeviceMode::Boot {
+        return Err(XcanError::Unsupported(format!(
+            "X-CAN {} is in Boot mode; run `xcan-tui reboot` (or `flash` if the App image is invalid)",
+            device.serial
+        )));
+    }
+    Ok(device)
 }
 
 /// Switch modes, release the old interface, and open the same device in the new mode.
@@ -124,14 +144,14 @@ pub fn flash(
     no_reboot: bool,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<FlashResult> {
-    check_signed_image(image)?;
+    let crc32 = validate_signed_image(image)?;
     let device = open_selected(discovery, serial)?;
     let boot = if device.mode() == DeviceMode::Boot {
         device
     } else {
         switch_mode(discovery, device, DeviceMode::Boot)?
     };
-    BootClient::new(&*boot).upload_image(image, on_progress)?;
+    BootClient::new(&*boot).upload_validated_image(image, crc32, on_progress)?;
 
     let serial = boot.serial().to_owned();
     let app = if no_reboot {

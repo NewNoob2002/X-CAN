@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -20,8 +22,8 @@ use xcan_core::protocol::control::{
 };
 use xcan_core::protocol::{gs_usb, jcan};
 use xcan_core::{
-    AppInfo, BootConfig, CanBus, CanModeFlags, ControlTransport, DeviceDiscovery, DeviceMode,
-    InjectMode, InjectStartRequest, XcanError,
+    AppInfo, BootConfig, CanBus, CanChannelConfig, CanModeFlags, ControlTransport, DeviceDiscovery,
+    DeviceMode, InjectMode, InjectStartRequest, InjectStatus, XcanError,
 };
 
 type CliResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -118,9 +120,15 @@ struct InjectArgs {
     /// Delay from the start of a frame in frame-sync mode.
     #[arg(long, default_value = "0ns")]
     delay: String,
-    /// Nominal bitrate in bit/s for durations specified in bit units.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    /// Nominal bitrate in bit/s for durations specified in bit units on an already running bus.
+    #[arg(long, conflicts_with = "start_can", value_parser = clap::value_parser!(u32).range(1..))]
     bitrate: Option<u32>,
+    /// Start CAN for this task at the specified nominal bitrate in bit/s.
+    #[arg(long, value_name = "BITRATE", value_parser = clap::value_parser!(u32).range(1..))]
+    start_can: Option<u32>,
+    /// Target sample point in permille when starting CAN (defaults to 875).
+    #[arg(long, requires = "start_can", value_parser = clap::value_parser!(u16).range(1..1000))]
+    sample_point: Option<u16>,
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=i64::from(COUNT_MAX)))]
     count: u16,
     /// Unlock duration in seconds.
@@ -133,17 +141,31 @@ impl InjectArgs {
         if !self.yes {
             return Err(XcanError::InvalidArgument("inject requires --yes".into()));
         }
+        let bitrate = self.start_can.or(self.bitrate);
         let request = InjectStartRequest {
             mode: match self.mode {
                 InjectionMode::Immediate => InjectMode::Immediate,
                 InjectionMode::FrameSync => InjectMode::FrameSync,
             },
-            width_ns: parse_duration_ns(&self.width, WIDTH_MIN_NS, WIDTH_MAX_NS, self.bitrate)?,
-            delay_ns: parse_duration_ns(&self.delay, 0, DELAY_MAX_NS, self.bitrate)?,
+            width_ns: parse_duration_ns(&self.width, WIDTH_MIN_NS, WIDTH_MAX_NS, bitrate)?,
+            delay_ns: parse_duration_ns(&self.delay, 0, DELAY_MAX_NS, bitrate)?,
             count: self.count,
         };
         encode_inject_start(&request)?;
         Ok(request)
+    }
+
+    fn can_config(&self) -> xcan_core::Result<Option<CanChannelConfig>> {
+        self.start_can
+            .map(|bitrate| {
+                gs_usb::xcan_channel_config(
+                    bitrate,
+                    None,
+                    self.sample_point.unwrap_or(875),
+                    CanModeFlags::default(),
+                )
+            })
+            .transpose()
     }
 }
 
@@ -220,16 +242,7 @@ fn run(cli: Cli) -> CliResult {
             };
             show_config(&config);
         }
-        Command::Inject(args) => {
-            let request = args.request()?;
-            let device = open()?;
-            let status = ControlClient::new(&*device).run_inject_task(
-                &request,
-                args.unlock_seconds,
-                Duration::from_millis(20),
-            )?;
-            println!("Injection result (device re-locked) {status:#?}");
-        }
+        Command::Inject(args) => inject(discovery, serial, &args)?,
         Command::CanTest(args) => can_test(discovery, serial, &args)?,
     }
     Ok(())
@@ -338,6 +351,80 @@ fn show_config(config: &BootConfig) {
     );
 }
 
+fn inject(discovery: NusbDiscovery, serial: Option<&str>, args: &InjectArgs) -> CliResult {
+    let request = args.request()?;
+    let config = args.can_config()?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&cancelled);
+    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
+    let selected = maintenance::select_app(&discovery, serial)?;
+    let device = discovery.open_control(&selected.serial, DeviceMode::App)?;
+    inject_on_device(
+        &*device,
+        &request,
+        args.unlock_seconds,
+        config,
+        |config| {
+            Ok(Box::new(discovery.open_can(
+                &selected.serial,
+                true,
+                config,
+            )?))
+        },
+        || cancelled.load(Ordering::Relaxed),
+    )
+}
+
+fn inject_on_device(
+    device: &dyn ControlTransport,
+    request: &InjectStartRequest,
+    unlock_seconds: u16,
+    config: Option<CanChannelConfig>,
+    start_can: impl FnOnce(CanChannelConfig) -> xcan_core::Result<Box<dyn CanBus>>,
+    cancelled: impl Fn() -> bool,
+) -> CliResult {
+    let mut can = config.map(start_can).transpose()?;
+    let client = ControlClient::new(device);
+    let task = client.run_inject_task_cancellable(
+        request,
+        unlock_seconds,
+        Duration::from_millis(20),
+        &cancelled,
+    );
+    match &task {
+        Ok(status) => show_inject_status(status),
+        Err(_) if cancelled() => match client.inject_status() {
+            Ok(status) => show_inject_status(&status),
+            Err(error) => eprintln!("Could not read final injection state: {error}"),
+        },
+        Err(_) => {}
+    }
+    let stop = can.as_deref_mut().map(CanBus::stop).transpose();
+    match (task, stop) {
+        (Err(task), Err(stop)) => Err(format!("{task}; also failed to stop CAN: {stop}").into()),
+        (Ok(_), Err(stop)) => Err(format!("failed to stop CAN: {stop}").into()),
+        (Err(XcanError::CanStopped), Ok(_)) if config.is_none() => Err(
+            "CAN channel is stopped; use --start-can <BITRATE> to start it for injection".into(),
+        ),
+        (Err(task), Ok(_)) => Err(task.into()),
+        (Ok(_), Ok(_)) => Ok(()),
+    }
+}
+
+fn show_inject_status(status: &InjectStatus) {
+    println!(
+        "Injection state {:?} (lock reason {:?})\nInjected {}, missed {}, remaining {}\nPulse width last/min/max {}/{}/{} ns",
+        status.state,
+        status.lock_reason,
+        status.injected,
+        status.missed,
+        status.remaining,
+        status.last_ns,
+        status.min_ns,
+        status.max_ns,
+    );
+}
+
 fn can_test(discovery: NusbDiscovery, serial: Option<&str>, args: &CanTestArgs) -> CliResult {
     let modes = CanModeFlags {
         fd: args.data_bitrate.is_some(),
@@ -356,7 +443,7 @@ fn can_test(discovery: NusbDiscovery, serial: Option<&str>, args: &CanTestArgs) 
         args.sample_point,
         modes,
     )?;
-    let xcan_device = select_device(&discovery.scan(&[DeviceMode::App])?, serial)?;
+    let xcan_device = maintenance::select_app(&discovery, serial)?;
     let jcan_devices = discovery.scan_jcan()?;
     let jcan_serial = select_jcan(&jcan_devices, args.jcan_serial_number.as_deref())?;
     let mut jcan = discovery.open_jcan(jcan_serial, jcan_config, true)?;

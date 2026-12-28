@@ -4,6 +4,8 @@
 
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 use crate::error::{Result, XcanError};
 use crate::transport::{ControlTransport, usb_ids};
 use crate::types::{BootConfig, BootInfo, BootStatus, BootUpdateState, DeviceMode};
@@ -38,6 +40,14 @@ pub const HEADER_SIZE: usize = 0x200;
 pub const APP_CAPACITY: usize = 77_824;
 /// `MCUboot` image header magic (`IMAGE_MAGIC`).
 pub const IMAGE_MAGIC: u32 = 0x96F3_B83D;
+
+const TLV_INFO_MAGIC: u16 = 0x6907;
+const TLV_PROTECTED_INFO_MAGIC: u16 = 0x6908;
+const TLV_HEADER_LEN: usize = 4;
+const TLV_KEYHASH: u16 = 0x01;
+const TLV_SHA256: u16 = 0x10;
+const TLV_ECDSA_SIG: u16 = 0x22;
+const MAX_ECDSA_TLV_LEN: usize = 128;
 
 /// Wire length of Boot `GET_INFO` response.
 pub const BOOT_INFO_LEN: usize = 40;
@@ -262,17 +272,9 @@ pub fn encode_boot_config(cfg: &BootConfig) -> Result<[u8; BOOT_CONFIG_LEN]> {
     Ok(out)
 }
 
-/// Validate a signed `MCUboot` application image before flashing and return its CRC-32.
-///
-/// Checks total size (`HEADER_SIZE < len <= APP_CAPACITY`), `IMAGE_MAGIC`,
-/// `header_size == 0x200`, non-zero `image_size`, and truncation against
-/// `header_size + image_size + protected_size + 4`.
+/// Check the `MCUboot` layout and SHA-256 digest and return the transport CRC-32.
+/// Boot verifies the signature against its own public key.
 pub fn validate_signed_image(data: &[u8]) -> Result<u32> {
-    check_signed_image(data)?;
-    Ok(crc32fast::hash(data))
-}
-
-pub(crate) fn check_signed_image(data: &[u8]) -> Result<()> {
     if data.len() <= HEADER_SIZE || data.len() > APP_CAPACITY {
         return Err(XcanError::InvalidArgument(format!(
             "signed image size {} bytes must be in ({HEADER_SIZE}..={APP_CAPACITY})",
@@ -302,15 +304,108 @@ pub(crate) fn check_signed_image(data: &[u8]) -> Result<()> {
         ));
     }
 
-    // TLV info header is at least 4 bytes immediately after image + protected TLV area.
-    let min_total = u64::from(header_size) + u64::from(image_size) + u64::from(protected_size) + 4;
-    if min_total > data.len() as u64 {
-        return Err(XcanError::InvalidArgument(format!(
-            "signed image appears truncated: header requires at least {min_total} bytes, got {}",
-            data.len()
-        )));
+    if read_le_u32(data, 16) != 0 {
+        return Err(XcanError::InvalidArgument(
+            "X-CAN Boot requires image flags to be zero".into(),
+        ));
     }
 
+    let payload_end = u64::from(header_size) + u64::from(image_size);
+    let protected_end = payload_end + u64::from(protected_size);
+    if protected_end + TLV_HEADER_LEN as u64 > data.len() as u64 {
+        return Err(XcanError::InvalidArgument(
+            "signed image is truncated before its TLV records".into(),
+        ));
+    }
+    let (payload_end, protected_end) = (payload_end as usize, protected_end as usize);
+    let protected = &data[payload_end..protected_end];
+    let unprotected = &data[protected_end..];
+    validate_image_tlvs(protected, unprotected, &data[..protected_end])?;
+    Ok(crc32fast::hash(data))
+}
+
+fn validate_image_tlvs(protected: &[u8], unprotected: &[u8], signed: &[u8]) -> Result<()> {
+    let mut digest = None;
+    let mut key_seen = false;
+    let mut signature_found = false;
+    for (section, magic) in [
+        (protected, TLV_PROTECTED_INFO_MAGIC),
+        (unprotected, TLV_INFO_MAGIC),
+    ] {
+        let is_protected = magic == TLV_PROTECTED_INFO_MAGIC;
+        if is_protected && section.is_empty() {
+            continue;
+        }
+        let name = if is_protected {
+            "protected"
+        } else {
+            "unprotected"
+        };
+        if section.len() < TLV_HEADER_LEN || read_le_u16(section, 0) != magic {
+            return Err(XcanError::InvalidArgument(format!(
+                "invalid {name} image TLV info header"
+            )));
+        }
+        if usize::from(read_le_u16(section, 2)) != section.len() {
+            return Err(XcanError::InvalidArgument(format!(
+                "{name} image TLV total does not match its length"
+            )));
+        }
+        let mut records = &section[TLV_HEADER_LEN..];
+        while !records.is_empty() {
+            if records.len() < TLV_HEADER_LEN {
+                return Err(XcanError::InvalidArgument(format!(
+                    "truncated {name} image TLV record header"
+                )));
+            }
+            let kind = read_le_u16(records, 0);
+            let end = TLV_HEADER_LEN + usize::from(read_le_u16(records, 2));
+            if end > records.len() {
+                return Err(XcanError::InvalidArgument(format!(
+                    "image TLV {kind:#06x} extends beyond the {name} section"
+                )));
+            }
+            let (record, rest) = records.split_at(end);
+            records = rest;
+            let value = &record[TLV_HEADER_LEN..];
+            match kind {
+                TLV_SHA256 => {
+                    let expected = digest.get_or_insert_with(|| Sha256::digest(signed));
+                    if value != &expected[..] {
+                        return Err(XcanError::InvalidArgument("image SHA-256 TLV does not match the header, payload and protected TLVs".into()));
+                    }
+                }
+                TLV_KEYHASH if (1..=32).contains(&value.len()) => key_seen = true,
+                TLV_KEYHASH => {
+                    return Err(XcanError::InvalidArgument(
+                        "invalid image key hash TLV length".into(),
+                    ));
+                }
+                TLV_ECDSA_SIG => {
+                    signature_found |= key_seen && (1..=MAX_ECDSA_TLV_LEN).contains(&value.len());
+                    key_seen = false;
+                }
+                // Other unprotected TLV types allowed by the configured MCUboot verifier.
+                0x02 | 0x11 | 0x12 | 0x20 | 0x21 | 0x23 | 0x24 | 0x30..=0x33 => {}
+                _ if is_protected => {}
+                _ => {
+                    return Err(XcanError::InvalidArgument(format!(
+                        "image TLV {kind:#06x} must be protected"
+                    )));
+                }
+            }
+        }
+    }
+    if digest.is_none() {
+        return Err(XcanError::InvalidArgument(
+            "image is missing its SHA-256 TLV".into(),
+        ));
+    }
+    if !signature_found {
+        return Err(XcanError::InvalidArgument(
+            "image is missing an ECDSA signature TLV with a key hash".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -482,8 +577,17 @@ impl<'a, T: ControlTransport + ?Sized> BootClient<'a, T> {
         data: &[u8],
         on_progress: &mut dyn FnMut(usize, usize),
     ) -> Result<()> {
-        self.require_boot_mode()?;
         let crc32 = validate_signed_image(data)?;
+        self.upload_validated_image(data, crc32, on_progress)
+    }
+
+    pub(crate) fn upload_validated_image(
+        &self,
+        data: &[u8],
+        crc32: u32,
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<()> {
+        self.require_boot_mode()?;
         let total = data.len();
         let total_u32 = u32::try_from(total).map_err(|_| {
             XcanError::InvalidArgument("signed image length overflows u32".to_string())
@@ -651,8 +755,15 @@ impl<'a, T: ControlTransport + ?Sized> BootClient<'a, T> {
             Err(err) => return Err(err),
         }
 
+        // Once accepted, status may fail as Boot leaves the bus. The caller checks the new mode.
         match self.wait_idle(IDLE_TIMEOUT, true) {
-            Ok(_) | Err(XcanError::Disconnected { .. }) => Ok(()),
+            Ok(_)
+            | Err(
+                XcanError::Stall { .. }
+                | XcanError::Io(_)
+                | XcanError::Disconnected { .. }
+                | XcanError::Timeout { .. },
+            ) => Ok(()),
             Err(err) => Err(err),
         }
     }
