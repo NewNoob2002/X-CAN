@@ -168,3 +168,37 @@ target_compile_options(can_diag PRIVATE -Wall -Wextra -Werror)
 
 target_sources(xcan_app PRIVATE app/fw/can_task.c app/fw/usb_can_link.c)
 target_link_libraries(xcan_app PRIVATE gs_usb ctrl_proto can_diag usb_cherry fdcan)
+
+# MCUboot 只编译镜像校验所需的源文件；vendor 源不加 -Werror。
+option(XCAN_RELEASE_KEY "Embed the release public key in Boot instead of the public development key" OFF)
+set(mcuboot_dir "${CMAKE_CURRENT_SOURCE_DIR}/middleware/mcuboot")
+add_library(mcuboot STATIC
+    "${mcuboot_dir}/boot/bootutil/src/bootutil_find_key.c"
+    "${mcuboot_dir}/boot/bootutil/src/bootutil_img_hash.c"
+    "${mcuboot_dir}/boot/bootutil/src/fault_injection_hardening.c"
+    "${mcuboot_dir}/boot/bootutil/src/image_ecdsa.c"
+    "${mcuboot_dir}/boot/bootutil/src/image_validate.c"
+    "${mcuboot_dir}/boot/bootutil/src/tlv.c"
+    "${mcuboot_dir}/ext/mbedtls-asn1/src/asn1parse.c"
+    "${mcuboot_dir}/ext/mbedtls-asn1/src/platform_util.c"
+    "${mcuboot_dir}/ext/tinycrypt/lib/source/ecc.c"
+    "${mcuboot_dir}/ext/tinycrypt/lib/source/ecc_dsa.c"
+    "${mcuboot_dir}/ext/tinycrypt/lib/source/ecc_platform_specific.c"
+    "${mcuboot_dir}/ext/tinycrypt/lib/source/sha256.c"
+    "${mcuboot_dir}/ext/tinycrypt/lib/source/utils.c"
+)
+target_include_directories(mcuboot SYSTEM PUBLIC
+    "${mcuboot_dir}/boot/bootutil/include"
+    "${mcuboot_dir}/boot/bootutil/src"
+    "${mcuboot_dir}/ext/mbedtls-asn1/include"
+    "${mcuboot_dir}/ext/tinycrypt/lib/include"
+)
+target_include_directories(mcuboot PUBLIC "${platform_dir}/config/mcuboot")
+
+add_library(image_verify STATIC
+    driver/bus/image_verify.c
+    driver/bus/image_key_$<IF:$<BOOL:${XCAN_RELEASE_KEY}>,release,dev>.c
+)
+target_link_libraries(image_verify PUBLIC xcan_interface PRIVATE mcuboot)
+# MCUboot 的 fih_ret 本身带 volatile，用作返回类型时必然触发该警告。
+target_compile_options(image_verify PRIVATE -Wall -Wextra -Werror -Wno-ignored-qualifiers)
