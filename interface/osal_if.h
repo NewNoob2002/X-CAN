@@ -38,6 +38,13 @@ void osal_delay_until(uint32_t * p_release_ms, uint32_t period_ms);
 uint32_t osal_uptime_ms(void);
 
 /**
+ * @brief 从中断读取调度器启动后的毫秒数，与 osal_uptime_ms 使用同一时基。
+ *        仅限优先级数值不小于内核系统调用上限（本项目为 5）的中断。
+ * @return 运行时间，按 uint32_t 自然回绕。
+ */
+uint32_t osal_uptime_ms_from_isr(void);
+
+/**
  * @brief 阻塞到调用任务被通知或超时。返回前清除累计的通知，调用方应检查全部事件源。
  * @param timeout_ms 超时毫秒数；OSAL_WAIT_FOREVER 表示一直等待。
  */

@@ -7,6 +7,8 @@
 #include "can_timestamp.h"
 #include "debounce.h"
 #include "fdcan.h"
+#include "inject.h"
+#include "inject_policy.h"
 #include "led_policy.h"
 #include "osal_if.h"
 #include "platform_clock.h"
@@ -255,6 +257,8 @@ int main(void)
     boot_handoff_init();
     uart_log_init(platform_clock_hz());
     can_timestamp_init(platform_clock_hz());
+    inject_init();
+    inject_policy_init();
     /* 时钟降级时 USB 保持关闭，其余功能照常运行。 */
     can_task_create(reset_info.unique_id, board_clock_source() == HSE_PLL_144);
     osal_task_create(OSAL_TASK_SYSTEM, system_task);

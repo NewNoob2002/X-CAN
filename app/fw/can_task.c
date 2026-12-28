@@ -11,6 +11,8 @@
 #include "ctrl_proto.h"
 #include "fdcan.h"
 #include "gs_usb.h"
+#include "inject.h"
+#include "inject_policy.h"
 #include "osal_if.h"
 #include "startup.h"
 #include "usb_can_link.h"
@@ -22,6 +24,12 @@
 #define ENTER_BOOT_STATUS_TIMEOUT_MS 200U
 #define ENTER_BOOT_SETTLE_MS         10U
 #define ENTER_BOOT_DETACH_MS         20U
+
+#define CTRL_REQ_INJECT_FIRST        0x20U
+#define CTRL_REQ_INJECT_LOCK         0x22U
+#define CTRL_REQ_INJECT_STATUS       0x23U
+#define INJECT_STATE_RUNNING         2U
+#define NS_PER_SECOND                1000000000ULL
 
 static gs_usb_t s_gs;
 static usb_can_link_t s_link;
@@ -38,6 +46,7 @@ static atomic_bool s_usb_ready;
 static atomic_bool s_usb_init_ok;
 static atomic_bool s_usb_init_failed;
 static atomic_bool s_can_init_failed;
+static atomic_bool s_can_inject_ready;
 static atomic_bool s_enter_boot_requested;
 static _Atomic uint32_t s_usb_changes;
 static _Atomic uint32_t s_heartbeat;
@@ -111,6 +120,28 @@ static bool on_control(usb_control_request_t const * p_request, uint8_t * p_data
         return accepted;
     }
 
+    if ((p_request->request >= CTRL_REQ_INJECT_FIRST) && (p_request->request <= CTRL_REQ_INJECT_STATUS))
+    {
+        bool const can_ready = atomic_load(&s_can_inject_ready);
+        bool const accepted = inject_policy_on_control(p_request, p_data, p_length,
+                                                       osal_uptime_ms_from_isr(), can_ready);
+        if (accepted)
+        {
+            if (p_request->request == CTRL_REQ_INJECT_LOCK)
+            {
+                /* 中断内立即撤防硬件输出，再由 CAN 任务收尾并发布最终快照。 */
+                inject_abort();
+                osal_notify_from_isr(OSAL_TASK_CAN);
+            }
+            else if (!p_request->device_to_host
+                     || ((p_request->request == CTRL_REQ_INJECT_STATUS) && (*p_length >= 1U)
+                         && (p_data[0] == INJECT_STATE_RUNNING)))
+            {
+                osal_notify_from_isr(OSAL_TASK_CAN);
+            }
+        }
+        return accepted;
+    }
     if (p_request->request == CTRL_PROTO_REQ_ENTER_BOOT)
     {
         bool const accepted = ctrl_proto_on_control(p_request, p_data, p_length, &s_info, NULL, NULL);
@@ -139,6 +170,12 @@ static bool on_control(usb_control_request_t const * p_request, uint8_t * p_data
 
 static void on_ready(bool ready)
 {
+    if (!ready)
+    {
+        atomic_store(&s_can_inject_ready, false);
+        inject_policy_on_link_down();
+        inject_abort();
+    }
     usb_can_link_on_ready(&s_link, ready);
     atomic_store(&s_usb_ready, ready);
     (void)atomic_fetch_add(&s_usb_changes, 1U);
@@ -189,6 +226,8 @@ static _Noreturn void enter_boot_and_reset(void)
     }
     wait_ms(ENTER_BOOT_SETTLE_MS);
 
+    atomic_store(&s_can_inject_ready, false);
+    inject_policy_lock_now();
     can_stop();
     usb_cherry_disconnect();
     wait_ms(ENTER_BOOT_DETACH_MS);
@@ -197,6 +236,32 @@ static _Noreturn void enter_boot_and_reset(void)
     osal_critical_enter();
     boot_handoff_request_boot();
     platform_system_reset();
+}
+
+/** @brief 计算当前生效标称位时间（ns）；CAN 未就绪或处于内部回环时返回 0。 */
+static bool current_inject_bus_state(uint32_t * p_bit_time_ns)
+{
+    can_config_t config;
+    can_status_t status;
+    can_get_status(&status);
+    if (!gs_usb_active_config(&s_gs, &config) || ((config.modes & CAN_MODE_LOOPBACK) != 0U)
+        || (status.state == CAN_STATE_STOPPED) || (status.state == CAN_STATE_BUS_OFF))
+    {
+        *p_bit_time_ns = 0U;
+        return false;
+    }
+
+    uint32_t const clock_hz = can_capabilities()->clock_hz;
+    can_timing_t const * const p_nom = &config.nominal;
+    uint32_t const tq = 1U + p_nom->prop_seg + p_nom->phase_seg1 + p_nom->phase_seg2;
+    uint64_t const bit_clocks = (uint64_t)p_nom->brp * (uint64_t)tq;
+    if ((clock_hz == 0U) || (bit_clocks == 0U))
+    {
+        *p_bit_time_ns = 0U;
+        return false;
+    }
+    *p_bit_time_ns = (uint32_t)(((bit_clocks * NS_PER_SECOND) + ((uint64_t)clock_hz / 2ULL)) / (uint64_t)clock_hz);
+    return true;
 }
 
 static void can_task(void * p_argument)
@@ -235,7 +300,14 @@ static void can_task(void * p_argument)
             enter_boot_and_reset();
         }
         fdcan_service_bus_off();
-        osal_notify_wait(usb_can_link_step(&s_link));
+        uint32_t const wait_ms = usb_can_link_step(&s_link);
+
+        uint32_t bit_time_ns = 0U;
+        bool const inject_ready = atomic_load(&s_usb_ready) && current_inject_bus_state(&bit_time_ns);
+        atomic_store(&s_can_inject_ready, inject_ready);
+        inject_policy_poll(osal_uptime_ms(), inject_ready, bit_time_ns);
+
+        osal_notify_wait(wait_ms);
     }
 }
 
@@ -246,7 +318,7 @@ void can_task_create(uint32_t const p_unique_id[3], bool usb_enabled)
         .fw_minor = XCAN_FW_VERSION_MINOR,
         .fw_patch = XCAN_FW_VERSION_PATCH,
         .hw_revision = XCAN_HW_REVISION,
-        .capabilities = CTRL_PROTO_CAP_ENTER_BOOT | CTRL_PROTO_CAP_CAN_DIAG,
+        .capabilities = CTRL_PROTO_CAP_ENTER_BOOT | CTRL_PROTO_CAP_INJECT | CTRL_PROTO_CAP_CAN_DIAG,
     };
     _Static_assert(sizeof(s_info.device_id) == 3U * sizeof(uint32_t), "device id length");
     (void)memcpy(s_info.device_id, p_unique_id, sizeof(s_info.device_id));

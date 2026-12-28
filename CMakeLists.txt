@@ -249,8 +249,8 @@ target_link_libraries(fw_update PUBLIC xcan_interface PRIVATE lib)
 target_compile_options(fw_update PRIVATE -Wall -Wextra -Werror)
 
 target_sources(xcan_app PRIVATE app/fw/app_health.c app/fw/can_task.c app/fw/usb_can_link.c)
-target_link_libraries(xcan_app PRIVATE gs_usb ctrl_proto can_diag usb_cherry usb_desc_app
-    fdcan watchdog boot_handoff
+target_link_libraries(xcan_app PRIVATE gs_usb ctrl_proto inject_policy can_diag usb_cherry usb_desc_app
+    fdcan inject_driver watchdog boot_handoff
 )
 
 target_sources(xcan_boot PRIVATE "${platform_dir}/startup/launch.c")
