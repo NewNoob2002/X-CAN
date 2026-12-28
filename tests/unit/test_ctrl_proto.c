@@ -60,7 +60,7 @@ static uint8_t const EXPECTED_INFO[24] = {
     0x01U, 0x00U,               /* protocol_version = 1 */
     0x00U, 0x00U,               /* reserved0 = 0 */
     0x00U, 0x02U, 0x01U, 0x03U, /* fw 0.2.1, hw_rev 3 */
-    0x05U, 0x00U, 0x00U, 0x00U, /* capabilities = bit0(ENTER_BOOT) | bit2(CAN_DIAG)，未支持位清零 */
+    0x07U, 0x00U, 0x00U, 0x00U, /* capabilities = ENTER_BOOT | INJECT | CAN_DIAG，未支持位清零 */
     0x11U, 0x22U, 0x33U, 0x44U,
     0x55U, 0x66U, 0x77U, 0x88U,
     0x99U, 0xAAU, 0xBBU, 0xCCU
@@ -327,6 +327,9 @@ void test_reserved_unknown_and_malformed_requests_stall (void)
         0x04U,
         CTRL_PROTO_REQ_INJECT_BASE,
         0x21U,
+        0x22U,
+        0x23U,
+        0x24U,
         0x2FU,
         0xFFU
     };

@@ -180,6 +180,11 @@ target_include_directories(ctrl_proto PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module
 target_link_libraries(ctrl_proto PUBLIC xcan_interface PRIVATE lib)
 target_compile_options(ctrl_proto PRIVATE -Wall -Wextra -Werror)
 
+add_library(inject_policy STATIC module/inject/inject_policy.c)
+target_include_directories(inject_policy PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/module/inject")
+target_link_libraries(inject_policy PUBLIC xcan_interface PRIVATE lib)
+target_compile_options(inject_policy PRIVATE -Wall -Wextra -Werror)
+
 add_library(fdcan STATIC driver/bus/fdcan.c driver/bus/fdcan_logic.c driver/bus/can_timestamp.c)
 target_include_directories(fdcan PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus")
 target_link_libraries(fdcan PUBLIC xcan_interface PRIVATE stm32g431 bsp)

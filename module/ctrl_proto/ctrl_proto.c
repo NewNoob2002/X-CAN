@@ -171,7 +171,7 @@ ctrl_proto_on_control (usb_control_request_t const * p_request,
         }
 
         default:
-            /* 0x20+ 注入请求及其他未知编号本版本一律 STALL。 */
+            /* 注入请求由集成层先交给 inject_policy，其他未知编号 STALL。 */
             return false;
     }
 }
