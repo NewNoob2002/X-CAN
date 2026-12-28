@@ -339,7 +339,16 @@ fn render_session(frame: &mut Frame, area: Rect, app: &App) -> usize {
         ActiveTab::PerId => text.session_footer_per_id,
         ActiveTab::Transmit => text.session_footer_tx,
     };
-    let footer_height = 1 + u16::from(display_width(footer_str) > usize::from(area.width));
+    let controls = text.session_footer_controls;
+    let width = usize::from(area.width);
+    let footer = if display_width(footer_str) + 2 + display_width(controls) <= width {
+        vec![Line::raw(format!("{footer_str}  {controls}"))]
+    } else {
+        vec![
+            Line::raw(truncate_to_width(footer_str, width)),
+            Line::raw(controls),
+        ]
+    };
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -347,7 +356,7 @@ fn render_session(frame: &mut Frame, area: Rect, app: &App) -> usize {
             Constraint::Length(alert_height),
             Constraint::Length(1),
             Constraint::Min(6),
-            Constraint::Length(footer_height),
+            Constraint::Length(footer.len() as u16),
         ])
         .split(area);
 
@@ -363,9 +372,7 @@ fn render_session(frame: &mut Frame, area: Rect, app: &App) -> usize {
         ActiveTab::Transmit => render_tx_tab(frame, layout[3], view, app.lang),
     };
 
-    let footer = Paragraph::new(footer_str)
-        .wrap(Wrap { trim: true })
-        .style(Style::default().fg(Color::Black).bg(Color::Gray));
+    let footer = Paragraph::new(footer).style(Style::default().fg(Color::Black).bg(Color::Gray));
     frame.render_widget(footer, layout[4]);
 
     table_height

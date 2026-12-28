@@ -855,6 +855,10 @@ fn missed_periods_are_visible_at_80_columns_in_both_languages() {
         app.session.as_mut().unwrap().totals.tx_missed_periods = 7;
         let screen = render_to_string(&app, 80, 24);
         assert!(screen.contains(label), "{screen}");
+        assert!(
+            screen.contains(lang.text().session_footer_controls),
+            "{screen}"
+        );
     }
 }
 
