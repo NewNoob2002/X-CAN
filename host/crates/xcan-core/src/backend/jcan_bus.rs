@@ -57,6 +57,8 @@ pub struct JcanBus<B: BulkTransport> {
     last_other_traffic: Option<Instant>,
     /// A bus error was seen since the last report of sent frames.
     disturbed: bool,
+    /// A receipt exceeded the number of submitted frames. Its source cannot be identified.
+    tx_reports_ambiguous: bool,
     backlog: FrameRing,
 }
 
@@ -97,6 +99,7 @@ impl<B: BulkTransport> JcanBus<B> {
             last_done: None,
             last_other_traffic: None,
             disturbed: false,
+            tx_reports_ambiguous: false,
             backlog: FrameRing::new(BACKLOG_CAPACITY),
         };
         // Responses to a previous program would be taken for ours.
@@ -223,8 +226,12 @@ impl<B: BulkTransport> JcanBus<B> {
             Err(XcanError::Timeout { .. }) => return Ok(false),
             Err(error) => return Err(error),
         };
+        let was_ambiguous = self.tx_reports_ambiguous;
         for event in self.decoder.feed(&buffer[..length]) {
             self.handle(event);
+        }
+        if !was_ambiguous && self.tx_reports_ambiguous {
+            return Err(XcanError::TxUndrained);
         }
         Ok(true)
     }
@@ -241,9 +248,18 @@ impl<B: BulkTransport> JcanBus<B> {
                 self.backlog.push(frame);
             }
             Event::TxDone(count) => {
+                if self.tx_reports_ambiguous || self.last_sent.is_none() {
+                    return;
+                }
+                let count = usize::from(count);
+                if count > self.in_flight.len() {
+                    self.tx_reports_ambiguous = true;
+                    self.in_flight.clear();
+                    self.drains_at.clear();
+                    return;
+                }
                 self.last_done = Some(Instant::now());
                 self.disturbed = false;
-                let count = usize::from(count).min(self.in_flight.len());
                 for frame in self.in_flight.drain(..count) {
                     self.backlog.push(CanFrame {
                         direction: FrameDirection::TxEcho,
@@ -310,6 +326,9 @@ impl<B: BulkTransport> JcanBus<B> {
 
     fn tx_payload(&self, frame: &CanFrame) -> Result<[u8; jcan::SEND_LEN]> {
         self.require_running()?;
+        if self.tx_reports_ambiguous {
+            return Err(XcanError::TxUndrained);
+        }
         if self.config.modes.listen_only {
             return Err(XcanError::InvalidArgument(
                 "cannot send in listen-only mode".into(),
@@ -431,6 +450,7 @@ impl<B: BulkTransport> CanBus for JcanBus<B> {
         self.last_done = None;
         self.last_other_traffic = None;
         self.disturbed = false;
+        self.tx_reports_ambiguous = false;
         self.backlog.clear();
         self.execute(jcan::MODULE_CAN, jcan::CAN_STOP, &[])
     }

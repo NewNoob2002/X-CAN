@@ -406,6 +406,31 @@ fn echoes_sent_frames_and_delivers_received_ones() {
 }
 
 #[test]
+fn oversized_receipt_does_not_confirm_any_frame_and_requires_restart() {
+    let fake = Fake::new();
+    let mut bus = fake.open(CanModeFlags::default()).unwrap();
+    fake.device().acknowledge = false;
+    assert!(bus.try_send(&frame(1, &[])).unwrap());
+    fake.event(&[0xff, 0xb0, 2, 0]);
+    assert!(matches!(
+        bus.recv(Duration::ZERO),
+        Err(XcanError::TxUndrained)
+    ));
+    assert_eq!(bus.recv(Duration::ZERO).unwrap(), None);
+    assert!(matches!(
+        bus.try_send(&frame(2, &[])),
+        Err(XcanError::TxUndrained)
+    ));
+    assert_eq!(fake.device().sent.len(), 1);
+
+    bus.restart().unwrap();
+    fake.device().acknowledge = true;
+    assert!(bus.try_send(&frame(2, &[])).unwrap());
+    let echo = bus.recv(Duration::ZERO).unwrap().unwrap();
+    assert_eq!((echo.id, echo.direction), (2, FrameDirection::TxEcho));
+}
+
+#[test]
 fn never_overfills_the_queue_without_acknowledgement() {
     let fake = Fake::new();
     let mut bus = fake.open(CanModeFlags::default()).unwrap();

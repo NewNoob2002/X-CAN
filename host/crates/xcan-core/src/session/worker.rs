@@ -402,12 +402,15 @@ impl Worker {
                 self.event(Operation::Receive, error);
             }
             Err(XcanError::JcanTxDropped(count)) => self.jcan_loss(count),
-            Err(XcanError::TxRejected) => {
-                // The backend has no frame identity for this rejection. No outstanding
-                // ticket can safely use a later echo until the channel is restarted.
+            Err(error @ (XcanError::TxRejected | XcanError::TxUndrained)) => {
+                // The backend cannot identify confirmations until the channel is restarted.
                 self.restart_required = true;
-                self.cancel_transmissions(|| XcanError::TxRejected);
-                self.event(Operation::Receive, XcanError::TxRejected);
+                if matches!(error, XcanError::TxRejected) {
+                    self.cancel_transmissions(|| XcanError::TxRejected);
+                } else {
+                    self.cancel_transmissions(|| XcanError::TxUndrained);
+                }
+                self.event(Operation::Receive, error);
             }
             Err(error @ (XcanError::Io(_) | XcanError::Permission { .. })) => {
                 self.link_failure(Operation::Receive, error);
@@ -628,7 +631,10 @@ impl Worker {
             || matches!(&error, XcanError::Io(io) if io.kind() == io::ErrorKind::NetworkDown);
         let uncertain = matches!(
             error,
-            XcanError::Timeout { .. } | XcanError::Protocol(_) | XcanError::Io(_)
+            XcanError::Timeout { .. }
+                | XcanError::Protocol(_)
+                | XcanError::Io(_)
+                | XcanError::TxUndrained
         );
         self.complete(
             completion,
