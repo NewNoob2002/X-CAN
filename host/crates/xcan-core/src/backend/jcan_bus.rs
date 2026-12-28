@@ -17,6 +17,8 @@ const BUFFER_LEN: usize = 512;
 const DRAIN_IDLE: Duration = Duration::from_millis(20);
 const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 const SEND_POLL: Duration = Duration::from_millis(1);
+const TRY_SEND_DRAIN: Duration = Duration::from_millis(2);
+const TRY_SEND_COMMAND: Duration = Duration::from_millis(20);
 /// The device reports sent frames every 100 ms while it is sending.
 const DONE_FRESH: Duration = Duration::from_millis(150);
 const OTHER_TRAFFIC_RECENT: Duration = Duration::from_millis(5);
@@ -131,14 +133,20 @@ impl<B: BulkTransport> JcanBus<B> {
         (self.state, self.counters.0, self.counters.1)
     }
 
-    fn request(&self, module: u8, command: u8, payload: &[u8]) -> Result<Vec<u8>> {
+    fn request(
+        &self,
+        module: u8,
+        command: u8,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
         let wire = jcan::encode_request(module, command, payload);
-        if self.command.bulk_out(&wire, COMMAND_TIMEOUT)? != wire.len() {
+        if self.command.bulk_out(&wire, timeout)? != wire.len() {
             return Err(XcanError::Protocol(
                 "JCAN took only part of a request; reconnect it".into(),
             ));
         }
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut buffer = [0; BUFFER_LEN];
         loop {
             let timeout = deadline.saturating_duration_since(Instant::now());
@@ -156,7 +164,17 @@ impl<B: BulkTransport> JcanBus<B> {
     }
 
     fn execute(&self, module: u8, command: u8, payload: &[u8]) -> Result<()> {
-        match self.request(module, command, payload)?.as_slice() {
+        self.execute_with_timeout(module, command, payload, COMMAND_TIMEOUT)
+    }
+
+    fn execute_with_timeout(
+        &self,
+        module: u8,
+        command: u8,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<()> {
+        match self.request(module, command, payload, timeout)?.as_slice() {
             [1] => Ok(()),
             reply => Err(XcanError::Protocol(format!(
                 "JCAN rejected command {module}/{command}: {reply:02x?}"
@@ -166,7 +184,12 @@ impl<B: BulkTransport> JcanBus<B> {
 
     fn set_param(&self, name: &str, value: &[u8]) -> Result<()> {
         let mut payload = jcan::encode_param_name(name);
-        let current = self.request(jcan::MODULE_PARAM, jcan::PARAM_GET, &payload)?;
+        let current = self.request(
+            jcan::MODULE_PARAM,
+            jcan::PARAM_GET,
+            &payload,
+            COMMAND_TIMEOUT,
+        )?;
         if jcan::decode_param_value(&current)? == value {
             return Ok(());
         }
@@ -270,6 +293,27 @@ impl<B: BulkTransport> JcanBus<B> {
             && self.drains_at.len() < queue_limit
     }
 
+    fn tx_payload(&self, frame: &CanFrame) -> Result<[u8; jcan::SEND_LEN]> {
+        self.require_running()?;
+        if self.config.modes.listen_only {
+            return Err(XcanError::InvalidArgument(
+                "cannot send in listen-only mode".into(),
+            ));
+        }
+        jcan::encode_frame(frame, self.config.modes.fd)
+    }
+
+    fn submit_frame(&mut self, frame: &CanFrame, payload: &[u8], timeout: Duration) -> Result<()> {
+        let duration = Duration::from_nanos(jcan::max_frame_ns(frame, &self.config));
+        self.execute_with_timeout(jcan::MODULE_CAN, jcan::CAN_SEND, payload, timeout)?;
+        let now = Instant::now();
+        let start = self.drains_at.back().map_or(now, |&at| at.max(now));
+        self.drains_at.push_back(start + duration);
+        self.in_flight.push_back(frame.clone());
+        self.last_sent = Some(now);
+        Ok(())
+    }
+
     /// Report accepted frames that can no longer be in the device's queue.
     fn check_dropped(&mut self) -> Result<()> {
         let overdue = |time: Option<Instant>| time.is_none_or(|time| time.elapsed() > DONE_OVERDUE);
@@ -290,15 +334,7 @@ impl<B: BulkTransport> JcanBus<B> {
 impl<B: BulkTransport> CanBus for JcanBus<B> {
     /// Hand a frame to the device, waiting up to one second for room in its queue.
     fn send(&mut self, frame: &CanFrame) -> Result<()> {
-        self.require_running()?;
-        if self.config.modes.listen_only {
-            return Err(XcanError::InvalidArgument(
-                "cannot send in listen-only mode".into(),
-            ));
-        }
-        let payload = jcan::encode_frame(frame, self.config.modes.fd)?;
-        let duration = Duration::from_nanos(jcan::max_frame_ns(frame, &self.config));
-
+        let payload = self.tx_payload(frame)?;
         let deadline = Instant::now() + SEND_TIMEOUT;
         let mut wait = Duration::ZERO;
         loop {
@@ -324,13 +360,31 @@ impl<B: BulkTransport> CanBus for JcanBus<B> {
             wait = SEND_POLL;
         }
 
-        self.execute(jcan::MODULE_CAN, jcan::CAN_SEND, &payload)?;
-        let now = Instant::now();
-        let start = self.drains_at.back().map_or(now, |&at| at.max(now));
-        self.drains_at.push_back(start + duration);
-        self.in_flight.push_back(frame.clone());
-        self.last_sent = Some(now);
-        Ok(())
+        self.submit_frame(frame, &payload, COMMAND_TIMEOUT)
+    }
+
+    fn try_send(&mut self, frame: &CanFrame) -> Result<bool> {
+        self.require_running()?;
+        let deadline = Instant::now() + TRY_SEND_DRAIN;
+        // Apply the same pacing estimate only after consuming all ready reports.
+        while self.pump(Duration::ZERO)? {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+        }
+        if self.state == CanState::BusOff {
+            return Err(XcanError::BusOff);
+        }
+        if !self.has_room() {
+            return Ok(false);
+        }
+        let payload = self.tx_payload(frame)?;
+        self.submit_frame(frame, &payload, TRY_SEND_COMMAND)?;
+        Ok(true)
+    }
+
+    fn counted_tx_echoes(&self) -> bool {
+        true
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<CanFrame>> {

@@ -93,6 +93,8 @@ pub struct Totals {
     pub error_frames: u64,
     pub io_errors: u64,
     pub tx_failures: u64,
+    /// Scheduled periodic slots skipped because the session could not submit on time.
+    pub tx_missed_periods: u64,
     /// Device overflow indications. An indication can represent multiple lost frames.
     pub device_overflows: u64,
     /// Frames known to have been lost in backend receive queues.
@@ -248,7 +250,9 @@ impl Session {
     }
 
     /// Schedule a job immediately, then at most once per period. Missed deadlines are skipped.
-    /// `None` repeats until stopped. A failed send ends the job and resolves its ticket.
+    /// `None` repeats until stopped. A reported JCAN loss fails affected attempts, and the job
+    /// resumes after outstanding echoes drain. Finite jobs count only verified sends, so they
+    /// may make additional attempts after a JCAN loss. Other send failures end the job.
     pub fn start_periodic(
         &mut self,
         frame: CanFrame,

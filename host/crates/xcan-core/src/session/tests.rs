@@ -203,7 +203,7 @@ fn blocked_send_leaves_ui_unblocked_and_waiting_for_echo_keeps_receiving() {
     });
     result(ticket).unwrap();
     fake.fence();
-    assert_eq!(snapshot(&fake.session, false).totals.tx, 2);
+    assert_eq!(snapshot(&fake.session, false).totals.tx, 1);
 }
 
 #[test]

@@ -79,6 +79,17 @@ pub trait CanBus: Send {
     fn recv(&mut self, timeout: Duration) -> Result<Option<CanFrame>>;
     fn stop(&mut self) -> Result<()>;
 
+    /// Submit a frame without waiting for queue space. `Ok(false)` means nothing was submitted
+    /// and the caller can retry after servicing receive. The default preserves legacy buses.
+    fn try_send(&mut self, frame: &CanFrame) -> Result<bool> {
+        self.send(frame).map(|()| true)
+    }
+
+    /// Whether TX echoes are inferred from a count instead of identified by the device.
+    fn counted_tx_echoes(&self) -> bool {
+        false
+    }
+
     fn restart(&mut self) -> Result<()> {
         Err(XcanError::Unsupported("CAN restart".into()))
     }

@@ -57,6 +57,19 @@ impl CanBus for SocketCanBus {
         Ok(())
     }
 
+    fn try_send(&mut self, frame: &CanFrame) -> Result<bool> {
+        match self.send(frame) {
+            Ok(()) => Ok(true),
+            Err(XcanError::Io(error))
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.raw_os_error() == Some(libc::ENOBUFS) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn recv(&mut self, timeout: Duration) -> Result<Option<CanFrame>> {
         let fd = self.socket()?.as_raw_fd();
         let start = Instant::now();

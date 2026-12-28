@@ -18,6 +18,7 @@ const POLL: Duration = Duration::from_millis(2);
 const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 const ECHO_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_JOBS: usize = 32;
+const MAX_IN_FLIGHT: usize = 32;
 
 pub(super) enum Command {
     Send(CanFrame, Reply<()>),
@@ -42,15 +43,30 @@ struct Job {
     period: Duration,
     next: Instant,
     remaining: Option<u64>,
+    in_flight: u64,
     confirmed: Arc<AtomicU64>,
     reply: Reply<()>,
 }
 
 impl Job {
-    fn skip_missed(&mut self, now: Instant) {
-        if self.next < now {
-            self.next = now + self.period;
+    fn can_submit(&self) -> bool {
+        self.remaining
+            .is_none_or(|remaining| self.in_flight < remaining)
+    }
+
+    fn skip_missed(&mut self, now: Instant) -> u64 {
+        let elapsed = now.saturating_duration_since(self.next).as_nanos();
+        let period = self.period.as_nanos();
+        if elapsed < period || !self.can_submit() {
+            return 0;
         }
+        let remainder = elapsed % period;
+        let remainder = Duration::new(
+            (remainder / 1_000_000_000) as u64,
+            (remainder % 1_000_000_000) as u32,
+        );
+        self.next = now.checked_sub(remainder).unwrap_or(self.next);
+        u64::try_from(elapsed / period).unwrap_or(u64::MAX)
     }
 }
 
@@ -62,6 +78,7 @@ enum Completion {
 struct Pending {
     frame: CanFrame,
     deadline: Instant,
+    echo: Option<CanFrame>,
     // A timed-out submission still owns the next matching echo. Keep that slot until
     // its echo arrives or the channel is restarted, so it cannot confirm another send.
     completion: Option<Completion>,
@@ -76,7 +93,9 @@ pub(super) struct Worker {
     singles: VecDeque<(CanFrame, Reply<()>)>,
     jobs: Vec<Job>,
     prefer_job: bool,
-    pending: Option<Pending>,
+    pending: VecDeque<Pending>,
+    counted_tx_echoes: bool,
+    discard_counted_echoes: bool,
     restart_required: bool,
     state: SessionState,
     status: BusStatus,
@@ -100,7 +119,9 @@ impl Worker {
             singles: VecDeque::new(),
             jobs: Vec::new(),
             prefer_job: false,
-            pending: None,
+            pending: VecDeque::with_capacity(MAX_IN_FLIGHT),
+            counted_tx_echoes: false,
+            discard_counted_echoes: false,
             restart_required: false,
             state: SessionState::Opening,
             status: BusStatus::default(),
@@ -129,8 +150,10 @@ impl Worker {
             .map_or("can0", Source::log_interface)
             .to_owned();
         self.shared.lock().unwrap().source = source;
+        self.counted_tx_echoes = bus.counted_tx_echoes();
         self.set_state(SessionState::Running);
         let mut next_status = Instant::now();
+        let mut submitted = false;
         while !self.is_closing() && !self.state.is_terminal() {
             // Neither a full command queue nor a full receive queue can starve the other.
             if let Ok(command) = self.commands.try_recv() {
@@ -151,11 +174,11 @@ impl Worker {
                 thread::sleep(POLL);
                 continue;
             }
-            self.receive(&mut *bus);
+            self.receive(&mut *bus, if submitted { Duration::ZERO } else { POLL });
             if self.is_closing() || self.state.is_terminal() {
                 break;
             }
-            self.dispatch(&mut *bus, Instant::now());
+            submitted = self.dispatch(&mut *bus, Instant::now());
         }
         if self.state == SessionState::Disconnected {
             self.cancel_transmissions(|| XcanError::Disconnected {
@@ -257,10 +280,7 @@ impl Worker {
         match self.state {
             SessionState::BusOff => Err(XcanError::BusOff),
             SessionState::Running
-                if self.restart_required
-                    || self.pending.as_ref().is_some_and(|p| {
-                        p.completion.is_none() && Instant::now() >= p.deadline
-                    }) =>
+                if self.restart_required || self.pending.iter().any(|p| p.completion.is_none()) =>
             {
                 Err(XcanError::TxUndrained)
             }
@@ -293,6 +313,7 @@ impl Worker {
                     period,
                     next: Instant::now(),
                     remaining: count,
+                    in_flight: 0,
                     confirmed,
                     reply,
                 }),
@@ -327,7 +348,8 @@ impl Worker {
                 self.restart_required = true;
                 let result = bus.restart();
                 if result.is_ok() {
-                    self.pending = None;
+                    self.pending.clear();
+                    self.discard_counted_echoes = false;
                     self.restart_required = false;
                     self.status = BusStatus::default();
                     self.set_state(SessionState::Running);
@@ -358,8 +380,8 @@ impl Worker {
         }
     }
 
-    fn receive(&mut self, bus: &mut dyn CanBus) {
-        match bus.recv(POLL) {
+    fn receive(&mut self, bus: &mut dyn CanBus, timeout: Duration) {
+        match bus.recv(timeout) {
             Ok(Some(frame)) => self.observe(frame, bus.receive_drops(), Instant::now()),
             Ok(None) => {}
             Err(error @ XcanError::Disconnected { .. }) => {
@@ -375,20 +397,13 @@ impl Worker {
                 self.apply_status();
                 self.event(Operation::Receive, error);
             }
-            Err(error @ (XcanError::TxRejected | XcanError::JcanTxDropped(_))) => {
-                if let XcanError::JcanTxDropped(count) = error {
-                    self.shared.lock().unwrap().totals.jcan_tx_dropped += count as u64;
-                    if let Some(pending) = self.pending.take().and_then(|p| p.completion) {
-                        self.complete(
-                            pending,
-                            Err(XcanError::JcanTxDropped(count)),
-                            Instant::now(),
-                        );
-                    }
-                    self.event(Operation::Receive, XcanError::JcanTxDropped(count));
-                } else if let Some(pending) = self.pending.take().and_then(|p| p.completion) {
-                    self.complete(pending, Err(error), Instant::now());
-                }
+            Err(XcanError::JcanTxDropped(count)) => self.jcan_loss(count),
+            Err(XcanError::TxRejected) => {
+                // The backend has no frame identity for this rejection. No outstanding
+                // ticket can safely use a later echo until the channel is restarted.
+                self.restart_required = true;
+                self.cancel_transmissions(|| XcanError::TxRejected);
+                self.event(Operation::Receive, XcanError::TxRejected);
             }
             Err(error @ (XcanError::Io(_) | XcanError::Permission { .. })) => {
                 self.link_failure(Operation::Receive, error);
@@ -404,15 +419,64 @@ impl Worker {
         if frame.direction == FrameDirection::Error || frame.error {
             self.status = error_status(self.status, &frame);
             self.apply_status();
-        } else if frame.direction == FrameDirection::TxEcho
-            && self
-                .pending
-                .as_ref()
-                .is_some_and(|p| matches_tx_echo(&p.frame, &frame))
-            && let Some(completion) = self.pending.take().and_then(|p| p.completion)
-        {
-            self.complete(completion, Ok(()), now);
+        } else if frame.direction == FrameDirection::TxEcho {
+            self.expire(now);
+            self.observe_echo(frame, backend_drops, now);
+            return;
         }
+        self.capture(frame, backend_drops, now);
+    }
+
+    fn observe_echo(&mut self, echo: CanFrame, backend_drops: u64, now: Instant) {
+        if self.counted_tx_echoes {
+            // JCAN synthesizes echoes from the front of its submission queue. A partial
+            // count can be shifted by an earlier dropped frame, so publish only when
+            // every submission in the bounded group is accounted for.
+            let Some(next) = self.pending.iter_mut().find(|p| p.echo.is_none()) else {
+                return;
+            };
+            if !matches_tx_echo(&next.frame, &echo) {
+                return;
+            }
+            next.echo = Some(echo);
+            if self.pending.iter().all(|p| p.echo.is_some()) {
+                if std::mem::take(&mut self.discard_counted_echoes) {
+                    self.pending.clear();
+                    return;
+                }
+                while let Some(pending) = self.pending.pop_front() {
+                    self.capture(pending.echo.unwrap(), backend_drops, now);
+                    if let Some(completion) = pending.completion {
+                        self.complete(completion, Ok(()));
+                    }
+                }
+            }
+        } else if let Some(index) = self
+            .pending
+            .iter()
+            .position(|p| matches_tx_echo(&p.frame, &echo))
+        {
+            let pending = self.pending.remove(index).unwrap();
+            self.capture(echo, backend_drops, now);
+            if let Some(completion) = pending.completion {
+                self.complete(completion, Ok(()));
+            }
+        }
+    }
+
+    fn jcan_loss(&mut self, count: usize) {
+        self.shared.lock().unwrap().totals.jcan_tx_dropped += count as u64;
+        self.fail_pending(|| XcanError::JcanTxDropped(count));
+        // The backend truncates its unreported queue and keeps any still awaiting TX.
+        // Consume their echoes before starting a new group, without publishing them.
+        self.pending.retain(|p| p.echo.is_none());
+        self.pending
+            .truncate(self.pending.len().saturating_sub(count));
+        self.discard_counted_echoes = !self.pending.is_empty();
+        self.event(Operation::Receive, XcanError::JcanTxDropped(count));
+    }
+
+    fn capture(&mut self, frame: CanFrame, backend_drops: u64, now: Instant) {
         let included = self.config.filter.matches(&frame);
         let captured = CapturedFrame {
             frame,
@@ -433,81 +497,121 @@ impl Worker {
         }
     }
 
-    fn dispatch(&mut self, bus: &mut dyn CanBus, now: Instant) {
-        if let Some(pending) = &mut self.pending {
-            if now >= pending.deadline
-                && let Some(completion) = pending.completion.take()
-            {
-                self.complete(completion, Err(XcanError::TxUnconfirmed), now);
-                self.cancel_transmissions(|| XcanError::TxUndrained);
+    fn expire(&mut self, now: Instant) {
+        let mut expired = false;
+        for index in 0..self.pending.len() {
+            let pending = &mut self.pending[index];
+            if pending.deadline > now {
+                break;
             }
-            return;
-        }
-        if self.can_submit().is_err() {
-            return;
-        }
-        let due = self
-            .jobs
-            .iter_mut()
-            .filter(|job| job.next <= now)
-            .min_by_key(|job| job.next);
-        let (frame, completion) =
-            if let (Some(job), true) = (due, self.singles.is_empty() || self.prefer_job) {
-                job.next = now + job.period;
-                self.prefer_job = false;
-                (job.frame.clone(), Completion::Periodic(job.id))
-            } else {
-                let Some((frame, reply)) = self.singles.pop_front() else {
-                    return;
-                };
-                self.prefer_job = true;
-                (frame, Completion::Single(reply))
-            };
-        let result = bus
-            .require_tx_confirmation()
-            .and_then(|()| bus.send(&frame));
-        let dropped = bus.receive_drops();
-        self.shared.lock().unwrap().totals.backend_drops = dropped;
-        match result {
-            Ok(()) => {
-                self.pending = Some(Pending {
-                    frame,
-                    deadline: Instant::now() + ECHO_TIMEOUT,
-                    completion: Some(completion),
-                });
+            if let Some(completion) = pending.completion.take() {
+                self.complete(completion, Err(XcanError::TxUnconfirmed));
+                expired = true;
             }
-            Err(error) => {
-                let disconnected = matches!(error, XcanError::Disconnected { .. });
-                let bus_off = matches!(error, XcanError::BusOff)
-                    || matches!(&error, XcanError::Io(io) if io.kind() == io::ErrorKind::NetworkDown);
-                let uncertain = matches!(
-                    error,
-                    XcanError::Timeout { .. } | XcanError::Protocol(_) | XcanError::Io(_)
-                );
-                self.complete(
-                    completion,
-                    Err(if bus_off { XcanError::BusOff } else { error }),
-                    Instant::now(),
-                );
-                if disconnected {
-                    self.link_failure(
-                        Operation::Send,
-                        XcanError::Disconnected {
-                            operation: "sending CAN frame".into(),
-                        },
-                    );
-                } else if bus_off {
-                    self.status.state = Some(CanState::BusOff);
-                    self.apply_status();
-                } else if uncertain {
-                    self.restart_required = true;
-                    self.cancel_transmissions(|| XcanError::TxUndrained);
-                }
+        }
+        if expired {
+            for (_, reply) in self.singles.drain(..) {
+                let _ = reply.send(Err(XcanError::TxUndrained));
             }
         }
     }
 
-    fn complete(&mut self, completion: Completion, result: Result<()>, now: Instant) {
+    fn dispatch(&mut self, bus: &mut dyn CanBus, now: Instant) -> bool {
+        self.expire(now);
+        let missed = self.jobs.iter_mut().fold(0u64, |total, job| {
+            total.saturating_add(job.skip_missed(now))
+        });
+        if missed != 0 {
+            let mut shared = self.shared.lock().unwrap();
+            shared.totals.tx_missed_periods =
+                shared.totals.tx_missed_periods.saturating_add(missed);
+        }
+        if self.pending.len() == MAX_IN_FLIGHT || self.can_submit().is_err() {
+            return false;
+        }
+        let due = self
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| job.next <= now && job.can_submit())
+            .min_by_key(|(_, job)| job.next)
+            .map(|(index, _)| index)
+            .filter(|_| self.singles.is_empty() || self.prefer_job);
+        let frame = if let Some(index) = due {
+            &self.jobs[index].frame
+        } else if let Some((frame, _)) = self.singles.front() {
+            frame
+        } else {
+            return false;
+        };
+        let result = bus
+            .require_tx_confirmation()
+            .and_then(|()| bus.try_send(frame));
+        if matches!(result, Ok(false)) {
+            return false;
+        }
+        self.shared.lock().unwrap().totals.backend_drops = bus.receive_drops();
+        let (frame, completion) = if let Some(index) = due {
+            let job = &mut self.jobs[index];
+            job.next += job.period;
+            job.in_flight += 1;
+            self.prefer_job = false;
+            (
+                result.is_ok().then(|| job.frame.clone()),
+                Completion::Periodic(job.id),
+            )
+        } else {
+            let (frame, reply) = self.singles.pop_front().unwrap();
+            self.prefer_job = true;
+            (Some(frame), Completion::Single(reply))
+        };
+        match result {
+            Ok(submitted) => {
+                self.pending.push_back(Pending {
+                    frame: frame.unwrap(),
+                    deadline: now.max(Instant::now()) + ECHO_TIMEOUT,
+                    echo: None,
+                    completion: Some(completion),
+                });
+                submitted
+            }
+            Err(error) => {
+                self.send_failed(completion, error);
+                false
+            }
+        }
+    }
+
+    fn send_failed(&mut self, completion: Completion, error: XcanError) {
+        let disconnected = matches!(error, XcanError::Disconnected { .. });
+        let bus_off = matches!(error, XcanError::BusOff)
+            || matches!(&error, XcanError::Io(io) if io.kind() == io::ErrorKind::NetworkDown);
+        let uncertain = matches!(
+            error,
+            XcanError::Timeout { .. } | XcanError::Protocol(_) | XcanError::Io(_)
+        );
+        self.complete(
+            completion,
+            Err(if bus_off { XcanError::BusOff } else { error }),
+        );
+        if disconnected {
+            self.link_failure(
+                Operation::Send,
+                XcanError::Disconnected {
+                    operation: "sending CAN frame".into(),
+                },
+            );
+        } else if bus_off {
+            self.status.state = Some(CanState::BusOff);
+            self.apply_status();
+        } else if uncertain {
+            self.restart_required = true;
+            self.discard_counted_echoes = self.counted_tx_echoes;
+            self.cancel_transmissions(|| XcanError::TxUndrained);
+        }
+    }
+
+    fn complete(&mut self, completion: Completion, result: Result<()>) {
         if result
             .as_ref()
             .is_err_and(|error| !matches!(error, XcanError::SessionCancelled))
@@ -520,14 +624,16 @@ impl Worker {
             }
             Completion::Periodic(id) => {
                 if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
-                    let mut done = result.is_err();
+                    job.in_flight -= 1;
+                    let mut done = result
+                        .as_ref()
+                        .is_err_and(|error| !matches!(error, XcanError::JcanTxDropped(_)));
                     if result.is_ok() {
                         job.confirmed.fetch_add(1, Ordering::Relaxed);
                         if let Some(remaining) = &mut job.remaining {
                             *remaining -= 1;
                             done = *remaining == 0;
                         }
-                        job.skip_missed(now);
                     }
                     if done && let Some(job) = self.remove_job(id) {
                         let _ = job.reply.send(result);
@@ -537,10 +643,16 @@ impl Worker {
         }
     }
 
-    fn cancel_transmissions(&mut self, error: impl Fn() -> XcanError) {
-        if let Some(completion) = self.pending.as_mut().and_then(|p| p.completion.take()) {
-            self.complete(completion, Err(error()), Instant::now());
+    fn fail_pending(&mut self, error: impl Fn() -> XcanError) {
+        for index in 0..self.pending.len() {
+            if let Some(completion) = self.pending[index].completion.take() {
+                self.complete(completion, Err(error()));
+            }
         }
+    }
+
+    fn cancel_transmissions(&mut self, error: impl Fn() -> XcanError) {
+        self.fail_pending(&error);
         for (_, reply) in self.singles.drain(..) {
             let _ = reply.send(Err(error()));
         }

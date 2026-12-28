@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
@@ -131,17 +132,20 @@ pub(crate) struct SendArgs {
 
 pub(crate) fn sources() -> CliResult {
     let sources = list_sources()?;
-    let result = (|| {
-        let mut out = io::stdout().lock();
-        for source in sources {
-            writeln!(out, "{source}")?;
-        }
-        out.flush()
-    })();
-    match result {
+    match write_sources(&sources, &mut io::stdout().lock(), &mut io::stderr().lock()) {
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         result => Ok(result?),
     }
+}
+
+fn write_sources(sources: &[Source], out: &mut impl Write, err: &mut impl Write) -> io::Result<()> {
+    if sources.is_empty() {
+        return writeln!(err, "No CAN sources found.");
+    }
+    for source in sources {
+        writeln!(out, "{source}")?;
+    }
+    out.flush()
 }
 
 pub(crate) fn dump(args: &DumpArgs, serial: Option<&str>) -> CliResult {
@@ -271,14 +275,34 @@ pub(crate) fn send(args: SendArgs, serial: Option<&str>) -> CliResult {
             .start_periodic(args.frame, period, args.count)
             .and_then(|job| await_confirmation(&session, &cancelled, job.finished))
     } else {
-        (0..args.count.unwrap_or(1)).try_for_each(|_| {
-            let ticket = session.send(args.frame.clone())?;
-            await_confirmation(&session, &cancelled, ticket)
-        })
+        send_repeated(&session, &cancelled, &args.frame, args.count.unwrap_or(1))
     };
     let stop = session.close();
     result?;
     stop?;
+    Ok(())
+}
+
+fn send_repeated(
+    session: &Session,
+    cancelled: &AtomicBool,
+    frame: &CanFrame,
+    count: u64,
+) -> xcan_core::Result<()> {
+    const WINDOW: usize = 32;
+    let mut submitted = VecDeque::with_capacity(WINDOW);
+    for _ in 0..count {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(XcanError::SessionCancelled);
+        }
+        if submitted.len() == WINDOW {
+            await_confirmation(session, cancelled, submitted.pop_front().unwrap())?;
+        }
+        submitted.push_back(session.send(frame.clone())?);
+    }
+    for ticket in submitted {
+        await_confirmation(session, cancelled, ticket)?;
+    }
     Ok(())
 }
 
@@ -376,6 +400,15 @@ mod tests {
 
     use super::*;
     use crate::{Cli, Command};
+
+    #[test]
+    fn empty_sources_reports_on_stderr_only() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        write_sources(&[], &mut stdout, &mut stderr).unwrap();
+        assert_eq!(stdout, []);
+        assert_eq!(stderr, b"No CAN sources found.\n");
+    }
 
     #[test]
     fn dump_parses_source_filter_and_capture_limits() {

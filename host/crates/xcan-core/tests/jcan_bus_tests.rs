@@ -428,6 +428,27 @@ fn never_overfills_the_queue_without_acknowledgement() {
 }
 
 #[test]
+fn try_send_yields_at_full_queue_and_resumes_after_a_report() {
+    let fake = Fake::new();
+    let mut bus = fake.open(CanModeFlags::default()).unwrap();
+    fake.device().acknowledge = false;
+    for id in 0..3 {
+        assert!(bus.try_send(&frame(id, &[])).unwrap());
+    }
+    fake.device().events.push_back(hex(CLASSIC));
+    assert!(!bus.try_send(&frame(3, &[])).unwrap());
+    assert_eq!(fake.device().sent.len(), 3);
+    assert_eq!(
+        bus.recv(Duration::ZERO).unwrap(),
+        Some(frame(0x123, &[0xa1, 0xa2, 0xa3]))
+    );
+
+    fake.event(&[0xff, 0xb0, 3, 0]);
+    assert!(bus.try_send(&frame(3, &[])).unwrap());
+    assert_eq!(fake.device().sent.len(), 4);
+}
+
+#[test]
 fn recent_peer_traffic_requires_an_empty_estimate_beyond_three_in_flight() {
     for peer_traffic in [false, true] {
         let fake = Fake::new();
