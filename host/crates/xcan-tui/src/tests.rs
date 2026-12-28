@@ -20,7 +20,7 @@ fn flash_accepts_a_path_no_reboot_and_global_serial() {
     .unwrap();
     assert_eq!(args.serial_number.as_deref(), Some("ABC1"));
     assert!(
-        matches!(args.command, Command::Flash { image, no_reboot: true } if image == Path::new("a signed file.bin"))
+        matches!(args.command, Some(Command::Flash { image, no_reboot: true }) if image == Path::new("a signed file.bin"))
     );
 }
 
@@ -36,9 +36,9 @@ fn config_set_requires_fields_and_checks_printable_ascii() {
         "0",
     ])
     .unwrap();
-    let Command::Config {
+    let Some(Command::Config {
         command: ConfigCommand::Set(fields),
-    } = args.command
+    }) = args.command
     else {
         panic!("expected config set")
     };
@@ -84,7 +84,7 @@ fn injection_requires_explicit_yes_and_validates_parameters() {
         "5",
     ])
     .unwrap();
-    let Command::Inject(args) = params.command else {
+    let Some(Command::Inject(args)) = params.command else {
         panic!("expected inject")
     };
     let request = args.request().unwrap();
@@ -97,7 +97,7 @@ fn injection_requires_explicit_yes_and_validates_parameters() {
         "xcan-tui", "inject", "--yes", "--width", "1us", "--count", "2",
     ])
     .unwrap();
-    let Command::Inject(args) = invalid.command else {
+    let Some(Command::Inject(args)) = invalid.command else {
         panic!("expected inject")
     };
     assert!(args.request().is_err());
@@ -196,7 +196,7 @@ fn inject_can_option_starts_channel_and_stops_it_after_cancel_and_lock() {
         "1bit",
     ])
     .unwrap();
-    let Command::Inject(args) = cli.command else {
+    let Some(Command::Inject(args)) = cli.command else {
         panic!("expected inject")
     };
     let request = args.request().unwrap();
@@ -313,7 +313,7 @@ fn can_test_accepts_direction_timing_rate_limit_and_seed() {
         "1234",
     ])
     .unwrap();
-    let Command::CanTest(args) = args.command else {
+    let Some(Command::CanTest(args)) = args.command else {
         panic!("expected can-test")
     };
     assert_eq!(

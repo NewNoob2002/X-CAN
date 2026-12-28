@@ -6030,6 +6030,8 @@ dependencies = [
  "crossterm",
  "ctrlc",
  "ratatui",
+ "sys-locale",
+ "unicode-width",
  "xcan-core",
 ]
 

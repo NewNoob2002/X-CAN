@@ -397,7 +397,7 @@ mod tests {
             "42",
         ])
         .unwrap();
-        let Command::Dump(args) = cli.command else {
+        let Some(Command::Dump(args)) = cli.command else {
             panic!("expected dump")
         };
         assert_eq!(args.id, Some(0x123));
@@ -424,7 +424,7 @@ mod tests {
             "123##1AABB",
         ])
         .unwrap();
-        let Command::Send(args) = cli.command else {
+        let Some(Command::Send(args)) = cli.command else {
             panic!("expected send")
         };
         assert!(args.frame.fd && args.frame.brs);
