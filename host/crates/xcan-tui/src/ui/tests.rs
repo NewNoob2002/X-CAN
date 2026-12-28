@@ -1,7 +1,6 @@
 //! Unit, `TestBackend` rendering, and synthetic 8000 fps load tests for the interactive TUI.
 
 use std::io;
-use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use clap::Parser;
@@ -16,8 +15,9 @@ use xcan_core::{BusLoad, BusStatus, CanFrame, CanState, FrameDirection, XcanErro
 use crate::Cli;
 use crate::ui::i18n::{Lang, LangArg, is_chinese_locale};
 use crate::ui::model::{
-    Action, ActiveTab, App, FilterForm, FilterIdType, JobStatus, LIVE_FRAME_CAPACITY,
-    LiveSessionView, Modal, NOMINAL_BITRATE_PRESETS, QUIT_TIMEOUT, RecordingStatus, Screen,
+    Action, ActiveTab, App, DATA_SAMPLE_POINT_PRESETS, FilterForm, FilterIdType,
+    JCAN_DATA_BITRATE_PRESETS, JobStatus, LIVE_FRAME_CAPACITY, LiveSessionView, Modal,
+    NOMINAL_BITRATE_PRESETS, QUIT_TIMEOUT, RecordingStatus, SAMPLE_POINT_PRESETS, Screen,
     SetupFocus, TxForm, TxFrameKind, XCAN_DATA_BITRATE_PRESETS,
 };
 use crate::ui::render::{format_changed_bytes_line, render};
@@ -41,14 +41,6 @@ fn release(code: KeyCode) -> KeyEvent {
         kind: KeyEventKind::Release,
         state: crossterm::event::KeyEventState::NONE,
     }
-}
-
-fn no_file(_: &Path) -> bool {
-    false
-}
-
-fn existing_file(_: &Path) -> bool {
-    true
 }
 
 fn make_frame(id: u32, extended: bool, data: &[u8]) -> CanFrame {
@@ -222,15 +214,15 @@ fn windows_release_key_events_are_ignored() {
     let mut app = running_app(Lang::En, Source::Xcan("U1".into()), UsbChannel::default());
     let now = Instant::now();
     // Release of 'q' must NOT quit.
-    let actions = app.handle_key(release(KeyCode::Char('q')), now, &no_file);
+    let actions = app.handle_key(release(KeyCode::Char('q')), now);
     assert!(actions.is_empty());
     assert!(!app.should_exit);
     assert!(!app.is_quitting());
 
     // Press of '2' switches to PerId; Release of '1' does not switch back.
-    let _ = app.handle_key(press(KeyCode::Char('2')), now, &no_file);
+    let _ = app.handle_key(press(KeyCode::Char('2')), now);
     assert_eq!(app.active_tab, ActiveTab::PerId);
-    let _ = app.handle_key(release(KeyCode::Char('1')), now, &no_file);
+    let _ = app.handle_key(release(KeyCode::Char('1')), now);
     assert_eq!(app.active_tab, ActiveTab::PerId);
 }
 
@@ -244,24 +236,37 @@ fn setup_defaults_to_normal_mode_and_validates_xcan_and_socketcan() {
     assert_eq!(app.setup.usb.nominal_bitrate, 500_000);
     assert_eq!(app.setup.usb.data_bitrate, None);
 
-    // Every nominal bitrate preset and X-CAN data rate preset is valid for X-CAN.
     let xcan = Source::Xcan("DEV1".into());
-    for &nom in NOMINAL_BITRATE_PRESETS {
-        for &data in XCAN_DATA_BITRATE_PRESETS {
-            if data.is_some_and(|d| d < nom) {
-                continue;
+    let jcan = Source::Jcan("DEV2".into());
+    for (source, data_rates) in [
+        (&xcan, XCAN_DATA_BITRATE_PRESETS),
+        (&jcan, JCAN_DATA_BITRATE_PRESETS),
+    ] {
+        for &nominal_bitrate in NOMINAL_BITRATE_PRESETS {
+            for &sample_point in SAMPLE_POINT_PRESETS {
+                let usb = UsbChannel {
+                    nominal_bitrate,
+                    sample_point,
+                    ..UsbChannel::default()
+                };
+                assert!(
+                    validate_channel_config(source, usb).is_ok(),
+                    "{source}: {usb:?}"
+                );
             }
-            let sample = if data == Some(8_000_000) { 667 } else { 875 };
-            let usb = UsbChannel {
-                nominal_bitrate: nom,
-                data_bitrate: data,
-                sample_point: sample,
-                ..UsbChannel::default()
-            };
-            assert!(
-                validate_channel_config(&xcan, usb).is_ok(),
-                "failed for X-CAN {nom}/{data:?} sp={sample}"
-            );
+        }
+        for &data_bitrate in data_rates.iter().filter(|rate| rate.is_some()) {
+            for &data_sample_point in DATA_SAMPLE_POINT_PRESETS {
+                let usb = UsbChannel {
+                    data_bitrate,
+                    data_sample_point,
+                    ..UsbChannel::default()
+                };
+                assert!(
+                    validate_channel_config(source, usb).is_ok(),
+                    "{source}: {usb:?}"
+                );
+            }
         }
     }
 
@@ -271,7 +276,11 @@ fn setup_defaults_to_normal_mode_and_validates_xcan_and_socketcan() {
         data_bitrate: Some(5_000_000),
         ..UsbChannel::default()
     };
-    assert!(validate_channel_config(&xcan, invalid_5m).is_err());
+    let error = validate_channel_config(&xcan, invalid_5m).unwrap_err();
+    assert!(
+        error.contains("5000000") && error.contains("48 MHz"),
+        "{error}"
+    );
 
     // SocketCAN ignores USB settings and always validates.
     let sock = Source::SocketCan("can0".into());
@@ -284,27 +293,23 @@ fn setup_defaults_to_normal_mode_and_validates_xcan_and_socketcan() {
         Source::Xcan("X1".into()),
     ]));
     let now = Instant::now();
-    // Source 0 is JCAN -> Tab enters Settings, row 4 is Mode, row 5 is JCAN termination.
-    let _ = app.handle_key(press(KeyCode::Tab), now, &no_file);
+    // Source 0 is JCAN -> Tab enters Settings, row 4 is Mode.
+    let _ = app.handle_key(press(KeyCode::Tab), now);
     assert_eq!(app.setup.focus, SetupFocus::Settings);
     for _ in 0..4 {
-        let _ = app.handle_key(press(KeyCode::Down), now, &no_file);
+        let _ = app.handle_key(press(KeyCode::Down), now);
     }
-    let _ = app.handle_key(press(KeyCode::Char(' ')), now, &no_file);
+    let _ = app.handle_key(press(KeyCode::Char(' ')), now);
     assert!(app.setup.usb.listen_only);
-    let _ = app.handle_key(press(KeyCode::Down), now, &no_file);
-    let _ = app.handle_key(press(KeyCode::Char(' ')), now, &no_file);
-    assert!(app.setup.usb.jcan_termination);
-
-    // Open session emits Action::OpenSession with listen_only=true and jcan_termination=true.
-    let actions = app.handle_key(press(KeyCode::Enter), now, &no_file);
+    // Open in listen-only mode and preserve the adapter's termination setting.
+    let actions = app.handle_key(press(KeyCode::Enter), now);
     assert_eq!(actions.len(), 1);
     let Action::OpenSession(cfg) = &actions[0] else {
         panic!("expected OpenSession");
     };
     assert_eq!(cfg.source, Some(Source::Jcan("J1".into())));
     assert!(cfg.usb.listen_only);
-    assert!(cfg.usb.jcan_termination);
+    assert_eq!(cfg.usb.jcan_termination, None);
 }
 
 #[test]
@@ -341,7 +346,7 @@ fn ring_buffer_pause_scroll_follow_and_clear_while_frames_arrive() {
     }
 
     // Pause freezes visible snapshot, while incoming frames still update totals & live ring.
-    let _ = app.handle_key(press(KeyCode::Char(' ')), now, &no_file);
+    let _ = app.handle_key(press(KeyCode::Char(' ')), now);
     let paused_last_seq = {
         let view = app.session.as_ref().unwrap();
         assert!(view.paused);
@@ -377,13 +382,13 @@ fn ring_buffer_pause_scroll_follow_and_clear_while_frames_arrive() {
     }
 
     // Scrolling while paused works cleanly.
-    let _ = app.handle_key(press(KeyCode::Home), now, &no_file);
+    let _ = app.handle_key(press(KeyCode::Home), now);
     assert_eq!(app.session.as_ref().unwrap().live_selected, 0);
-    let _ = app.handle_key(press(KeyCode::Down), now, &no_file);
+    let _ = app.handle_key(press(KeyCode::Down), now);
     assert_eq!(app.session.as_ref().unwrap().live_selected, 1);
 
     // Unpause resumes follow newest and catches up to latest sequence.
-    let _ = app.handle_key(press(KeyCode::Char('p')), now, &no_file);
+    let _ = app.handle_key(press(KeyCode::Char('p')), now);
     {
         let view = app.session.as_ref().unwrap();
         assert!(!view.paused);
@@ -397,13 +402,13 @@ fn ring_buffer_pause_scroll_follow_and_clear_while_frames_arrive() {
     }
 
     // Scrolling up disables follow; End/f re-enables follow.
-    let _ = app.handle_key(press(KeyCode::Up), now, &no_file);
+    let _ = app.handle_key(press(KeyCode::Up), now);
     assert!(!app.session.as_ref().unwrap().follow_newest);
-    let _ = app.handle_key(press(KeyCode::Char('f')), now, &no_file);
+    let _ = app.handle_key(press(KeyCode::Char('f')), now);
     assert!(app.session.as_ref().unwrap().follow_newest);
 
     // Clear empties displayed frames without resetting totals.
-    let _ = app.handle_key(press(KeyCode::Char('c')), now, &no_file);
+    let _ = app.handle_key(press(KeyCode::Char('c')), now);
     {
         let view = app.session.as_ref().unwrap();
         assert_eq!(view.visible_live_len(), 0);
@@ -489,7 +494,7 @@ fn no_single_unconfirmed_key_sends_and_input_validation_works() {
             }
             app.active_tab = tab;
             app.modal = Modal::None;
-            let actions = app.handle_key(press(KeyCode::Char(ch)), now, &no_file);
+            let actions = app.handle_key(press(KeyCode::Char(ch)), now);
             assert!(
                 !actions
                     .iter()
@@ -549,8 +554,8 @@ fn no_single_unconfirmed_key_sends_and_input_validation_works() {
             ..UsbChannel::default()
         },
     );
-    let _ = listen_app.handle_key(press(KeyCode::Char('t')), now, &no_file);
-    let actions = listen_app.handle_key(press(KeyCode::Enter), now, &no_file);
+    let _ = listen_app.handle_key(press(KeyCode::Char('t')), now);
+    let actions = listen_app.handle_key(press(KeyCode::Enter), now);
     assert!(actions.is_empty());
     assert!(matches!(listen_app.modal, Modal::Tx(ref f) if f.error.is_some()));
 
@@ -599,12 +604,12 @@ fn bus_off_never_auto_restarts_and_requires_manual_confirmation() {
     assert_eq!(app.session.as_ref().unwrap().state, SessionState::BusOff);
 
     // Pressing 'R' opens confirmation modal, does not restart immediately.
-    let actions = app.handle_key(press(KeyCode::Char('R')), now, &no_file);
+    let actions = app.handle_key(press(KeyCode::Char('R')), now);
     assert!(actions.is_empty());
     assert!(matches!(app.modal, Modal::RestartConfirm));
 
     // Confirming with 'y' emits Action::RestartBus.
-    let actions = app.handle_key(press(KeyCode::Char('y')), now, &no_file);
+    let actions = app.handle_key(press(KeyCode::Char('y')), now);
     assert!(matches!(actions.as_slice(), [Action::RestartBus]));
     assert!(app.session.as_ref().unwrap().restarting);
 
@@ -653,16 +658,21 @@ fn recording_asks_before_overwrite_and_tracks_state_and_errors() {
     let now = Instant::now();
 
     // Open recording modal.
-    let _ = app.handle_key(press(KeyCode::Char('w')), now, &existing_file);
+    let _ = app.handle_key(press(KeyCode::Char('w')), now);
     assert!(matches!(app.modal, Modal::Record(_)));
 
-    // Confirming an existing file opens OverwriteConfirm without starting recording yet.
-    let actions = app.handle_key(press(KeyCode::Enter), now, &existing_file);
-    assert!(actions.is_empty());
+    // The worker attempts to create a new file and asks before replacing an existing one.
+    let actions = app.handle_key(press(KeyCode::Enter), now);
+    assert!(matches!(actions.as_slice(), [Action::StartRecording(config)] if !config.overwrite));
+    app.on_recording_started(Err(XcanError::Recording(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "exists",
+    ))));
     assert!(matches!(app.modal, Modal::OverwriteConfirm { .. }));
+    assert!(app.handle_key(press(KeyCode::Enter), now).is_empty());
 
     // Confirming overwrite emits StartRecording with overwrite=true.
-    let actions = app.handle_key(press(KeyCode::Char('y')), now, &existing_file);
+    let actions = app.handle_key(press(KeyCode::Char('y')), now);
     assert_eq!(actions.len(), 1);
     let Action::StartRecording(cfg) = &actions[0] else {
         panic!("expected StartRecording");
@@ -677,7 +687,7 @@ fn recording_asks_before_overwrite_and_tracks_state_and_errors() {
     );
 
     // Pressing 'w' again stops recording and enters Flushing.
-    let actions = app.handle_key(press(KeyCode::Char('w')), now, &existing_file);
+    let actions = app.handle_key(press(KeyCode::Char('w')), now);
     assert!(matches!(actions.as_slice(), [Action::StopRecording]));
     assert_eq!(
         app.session.as_ref().unwrap().recording.status,
@@ -690,13 +700,6 @@ fn recording_asks_before_overwrite_and_tracks_state_and_errors() {
         app.session.as_ref().unwrap().recording.status,
         RecordingStatus::Stopped { written: 128 }
     );
-
-    // Race condition: AlreadyExists from recorder opens OverwriteConfirm too.
-    app.on_recording_started(Err(XcanError::Recording(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "exists",
-    ))));
-    assert!(matches!(app.modal, Modal::OverwriteConfirm { .. }));
 
     // Disk error transitions to Error state.
     app.modal = Modal::None;
@@ -714,8 +717,8 @@ fn periodic_jobs_add_start_confirm_edit_stop_and_errors() {
     let now = Instant::now();
 
     // Add job via 'a' + Enter (starts Idle; requires explicit start confirmation).
-    let _ = app.handle_key(press(KeyCode::Char('a')), now, &no_file);
-    let actions = app.handle_key(press(KeyCode::Enter), now, &no_file);
+    let _ = app.handle_key(press(KeyCode::Char('a')), now);
+    let actions = app.handle_key(press(KeyCode::Enter), now);
     assert!(actions.is_empty());
     assert_eq!(app.session.as_ref().unwrap().periodic_jobs.len(), 1);
     assert_eq!(
@@ -724,10 +727,11 @@ fn periodic_jobs_add_start_confirm_edit_stop_and_errors() {
     );
 
     // Pressing Enter opens StartJobConfirm; confirming starts the job.
-    let actions = app.handle_key(press(KeyCode::Enter), now, &no_file);
+    let actions = app.handle_key(press(KeyCode::Enter), now);
     assert!(actions.is_empty());
     assert!(matches!(app.modal, Modal::StartJobConfirm { slot: 1 }));
-    let actions = app.handle_key(press(KeyCode::Char('y')), now, &no_file);
+    assert!(app.handle_key(press(KeyCode::Enter), now).is_empty());
+    let actions = app.handle_key(press(KeyCode::Char('y')), now);
     assert!(matches!(
         actions.as_slice(),
         [Action::StartPeriodic { slot: 1, .. }]
@@ -749,8 +753,8 @@ fn quit_flow_waits_for_bus_and_recording_with_bounded_timeout() {
     app.session.as_mut().unwrap().recording.status = RecordingStatus::Recording;
     let t0 = Instant::now();
 
-    let actions = app.handle_key(press(KeyCode::Char('q')), t0, &no_file);
-    assert!(matches!(actions.as_slice(), [Action::BeginQuit]));
+    let actions = app.handle_key(press(KeyCode::Char('q')), t0);
+    assert!(matches!(actions.as_slice(), [Action::CloseSession]));
     assert!(app.is_quitting());
     assert!(!app.should_exit);
 
@@ -765,7 +769,7 @@ fn quit_flow_waits_for_bus_and_recording_with_bounded_timeout() {
 
     // Timeout case: stuck shutdown exits after QUIT_TIMEOUT.
     let mut app2 = running_app(Lang::En, Source::Xcan("X1".into()), UsbChannel::default());
-    let _ = app2.handle_key(ctrl('c'), t0, &no_file);
+    let _ = app2.handle_key(ctrl('c'), t0);
     assert!(!app2.should_exit);
     app2.on_tick(t0 + QUIT_TIMEOUT);
     assert!(app2.should_exit);
@@ -773,10 +777,85 @@ fn quit_flow_waits_for_bus_and_recording_with_bounded_timeout() {
 
     // Second Ctrl-C forces immediate exit.
     let mut app3 = running_app(Lang::En, Source::Xcan("X1".into()), UsbChannel::default());
-    let _ = app3.handle_key(ctrl('c'), t0, &no_file);
+    let _ = app3.handle_key(ctrl('c'), t0);
     assert!(!app3.should_exit);
-    let _ = app3.handle_key(ctrl('c'), t0 + Duration::from_millis(100), &no_file);
+    let _ = app3.handle_key(ctrl('c'), t0 + Duration::from_millis(100));
     assert!(app3.should_exit);
+}
+
+#[test]
+fn return_to_setup_awaits_recording_and_exposes_flush_errors() {
+    let mut app = running_app(Lang::En, Source::Xcan("X1".into()), UsbChannel::default());
+    app.session.as_mut().unwrap().recording.status = RecordingStatus::Recording;
+    let actions = app.handle_key(press(KeyCode::Char('S')), Instant::now());
+    assert!(matches!(actions.as_slice(), [Action::CloseSession]));
+    app.on_session_closed(Ok(()));
+    assert_eq!(app.screen, Screen::Session);
+    app.on_recording_finished(Err(XcanError::Recording(io::Error::other("disk full"))));
+    assert_eq!(app.screen, Screen::Setup);
+    assert!(app.setup.error.as_deref().unwrap().contains("disk full"));
+    assert!(!app.should_exit);
+}
+
+#[test]
+fn filtering_while_paused_uses_the_frozen_frames_and_ids() {
+    let mut app = running_app(Lang::En, Source::Xcan("X1".into()), UsbChannel::default());
+    let mut stats = StreamStats::new();
+    for id in [0x123, 0x124] {
+        let frame = make_frame(id, false, &[0]);
+        stats.record(&frame);
+        app.apply_batch(SessionBatch {
+            source: None,
+            state: SessionState::Running,
+            bus: BusStatus::default(),
+            totals: Totals::default(),
+            frames: vec![captured(frame, 0)],
+            events: Vec::new(),
+            ids: Some(stats.entries().clone()),
+        });
+    }
+    let now = Instant::now();
+    let _ = app.handle_key(press(KeyCode::Char('p')), now);
+    app.apply_batch(SessionBatch {
+        source: None,
+        state: SessionState::Running,
+        bus: BusStatus::default(),
+        totals: Totals::default(),
+        frames: vec![captured(make_frame(0x123, false, &[1]), 1)],
+        events: Vec::new(),
+        ids: None,
+    });
+    let _ = app.handle_key(press(KeyCode::Char('/')), now);
+    let Modal::Filter(form) = &mut app.modal else {
+        panic!("expected filter");
+    };
+    form.id_input.set("123");
+    let _ = app.handle_key(press(KeyCode::Enter), now);
+    let view = app.session.as_mut().unwrap();
+    assert_eq!(view.visible_live_len(), 1);
+    assert_eq!(view.visible_live_get(0).unwrap().captured.frame.data, [0]);
+    assert_eq!(view.visible_id_rows().len(), 1);
+    assert_eq!(view.visible_id_rows()[0].id, 0x123);
+    view.recording.path = Some("capture.csv".into());
+    view.recording.status = RecordingStatus::Recording;
+    let screen = render_to_string(&app, 80, 24);
+    assert!(
+        screen.contains("display only")
+            && screen.contains("capture.csv")
+            && screen.contains("all frames"),
+        "{screen}"
+    );
+    assert!(screen.contains("q:Quit"), "{screen}");
+}
+
+#[test]
+fn missed_periods_are_visible_at_80_columns_in_both_languages() {
+    for (lang, label) in [(Lang::En, "missed-periods:7"), (Lang::Zh, "错过周期:7")] {
+        let mut app = sample_session_app(lang);
+        app.session.as_mut().unwrap().totals.tx_missed_periods = 7;
+        let screen = render_to_string(&app, 80, 24);
+        assert!(screen.contains(label), "{screen}");
+    }
 }
 
 fn sample_session_app(lang: Lang) -> App {
@@ -947,6 +1026,7 @@ fn render_all_views_in_en_and_zh_across_terminal_sizes() {
                 started_at: Instant::now(),
                 bus_closed: false,
                 rec_pending: true,
+                return_to_setup: false,
             },
         ];
         for modal in modals {

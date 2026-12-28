@@ -237,6 +237,7 @@ pub enum RecordingStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordingInfo {
     pub status: RecordingStatus,
+    pub stop_error: Option<String>,
     pub path: Option<PathBuf>,
     pub format: CaptureFormat,
 }
@@ -245,6 +246,7 @@ impl Default for RecordingInfo {
     fn default() -> Self {
         Self {
             status: RecordingStatus::Idle,
+            stop_error: None,
             path: None,
             format: CaptureFormat::Csv,
         }
@@ -337,13 +339,7 @@ impl SetupState {
     }
 
     pub fn settings_count(&self) -> usize {
-        if self.is_socketcan() {
-            0
-        } else if self.is_jcan() {
-            6
-        } else {
-            5
-        }
+        if self.is_socketcan() { 0 } else { 5 }
     }
 }
 
@@ -491,6 +487,7 @@ pub enum Modal {
         started_at: Instant,
         bus_closed: bool,
         rec_pending: bool,
+        return_to_setup: bool,
     },
 }
 
@@ -499,8 +496,7 @@ pub enum Modal {
 pub enum Action {
     ScanSources,
     OpenSession(SessionConfig),
-    CloseSessionForSetup,
-    BeginQuit,
+    CloseSession,
     SendFrame(CanFrame),
     StartPeriodic {
         slot: u64,
@@ -515,7 +511,9 @@ pub enum Action {
         period: Duration,
     },
     StopPeriodic {
+        slot: u64,
         job_id: JobId,
+        delete: bool,
     },
     RestartBus,
     StartRecording(RecordingConfig),
@@ -538,7 +536,9 @@ pub struct LiveSessionView {
     pub filtered_frames: FrameRing<UiFrame>,
     pub paused: bool,
     pub paused_frames: Option<Vec<UiFrame>>,
+    pub paused_frame_indices: Vec<usize>,
     pub paused_ids: Option<Vec<IdRow>>,
+    pub paused_id_source: Vec<IdRow>,
     pub follow_newest: bool,
     pub live_selected: usize,
     pub id_map: HashMap<(u32, bool), IdRow>,
@@ -569,7 +569,9 @@ impl LiveSessionView {
             filtered_frames: FrameRing::new(LIVE_FRAME_CAPACITY),
             paused: false,
             paused_frames: None,
+            paused_frame_indices: Vec::new(),
             paused_ids: None,
+            paused_id_source: Vec::new(),
             follow_newest: true,
             live_selected: 0,
             id_map: HashMap::new(),
@@ -600,7 +602,11 @@ impl LiveSessionView {
     /// Number of currently visible live frames (respecting pause and display filter).
     pub fn visible_live_len(&self) -> usize {
         if let Some(snapshot) = &self.paused_frames {
-            snapshot.len()
+            if self.filter.is_active() {
+                self.paused_frame_indices.len()
+            } else {
+                snapshot.len()
+            }
         } else if self.filter.is_active() {
             self.filtered_frames.len()
         } else {
@@ -611,11 +617,40 @@ impl LiveSessionView {
     /// Fetch visible live frame at `index`.
     pub fn visible_live_get(&self, index: usize) -> Option<&UiFrame> {
         if let Some(snapshot) = &self.paused_frames {
+            let index = if self.filter.is_active() {
+                *self.paused_frame_indices.get(index)?
+            } else {
+                index
+            };
             snapshot.get(index)
         } else if self.filter.is_active() {
             self.filtered_frames.iter().nth(index)
         } else {
             self.live_frames.iter().nth(index)
+        }
+    }
+
+    pub fn rebuild_pause_filter(&mut self) {
+        if let Some(snapshot) = &self.paused_frames {
+            self.paused_frame_indices.clear();
+            if self.filter.is_active() {
+                self.paused_frame_indices
+                    .extend(snapshot.iter().enumerate().filter_map(|(idx, row)| {
+                        self.filter
+                            .filter
+                            .matches(&row.captured.frame)
+                            .then_some(idx)
+                    }));
+            }
+            let rows = self.paused_ids.get_or_insert_default();
+            rows.clear();
+            rows.extend(
+                self.paused_id_source
+                    .iter()
+                    .filter(|row| self.filter.filter.matches(&row.last_frame))
+                    .cloned(),
+            );
+            self.id_selected = self.id_selected.min(rows.len().saturating_sub(1));
         }
     }
 
@@ -745,7 +780,7 @@ impl App {
     /// Whether the next `Session::poll` should request the per-ID table copy.
     pub fn needs_ids(&self) -> bool {
         self.screen == Screen::Session
-            && self.active_tab == ActiveTab::PerId
+            && self.active_tab != ActiveTab::Transmit
             && self.session.as_ref().is_some_and(|s| !s.paused)
     }
 

@@ -275,25 +275,13 @@ fn build_usb_settings_lines(app: &App, focused: bool, width: u16) -> Vec<Line<'s
     } else {
         Style::default().fg(Color::DarkGray)
     };
-    let mut rows: Vec<(&str, String, Style)> = vec![
+    let rows: Vec<(&str, String, Style)> = vec![
         (text.label_nominal_bitrate, nom_val, Style::default()),
         (text.label_data_bitrate, data_val, Style::default()),
         (text.label_sample_point, sp_val, Style::default()),
         (text.label_data_sample_point, dsp_val, dsp_style),
         (text.label_mode, mode_val, mode_style),
     ];
-    if app.setup.is_jcan() {
-        rows.push((
-            text.label_jcan_termination,
-            if usb.jcan_termination {
-                text.value_on.to_owned()
-            } else {
-                text.value_off.to_owned()
-            },
-            Style::default(),
-        ));
-    }
-
     let label_col = rows
         .iter()
         .map(|(label, _, _)| display_width(label))
@@ -345,19 +333,25 @@ fn render_session(frame: &mut Frame, area: Rect, app: &App) -> usize {
 
     let alert_line = build_alert_or_loss_line(view, app.lang);
     let alert_height = u16::from(alert_line.is_some());
-
+    let status = build_status_header(view, app.lang, usize::from(area.width));
+    let footer_str = match app.active_tab {
+        ActiveTab::LiveFrames => text.session_footer_live,
+        ActiveTab::PerId => text.session_footer_per_id,
+        ActiveTab::Transmit => text.session_footer_tx,
+    };
+    let footer_height = 1 + u16::from(display_width(footer_str) > usize::from(area.width));
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),            // Status lines
-            Constraint::Length(alert_height), // Loss / bus-off / disconnect banner
-            Constraint::Length(1),            // Tab bar
-            Constraint::Min(6),               // Active tab content
-            Constraint::Length(1),            // Footer
+            Constraint::Length(status.len() as u16),
+            Constraint::Length(alert_height),
+            Constraint::Length(1),
+            Constraint::Min(6),
+            Constraint::Length(footer_height),
         ])
         .split(area);
 
-    render_status_header(frame, layout[0], view, app.lang);
+    frame.render_widget(Paragraph::new(status), layout[0]);
     if let Some(line) = alert_line {
         frame.render_widget(Paragraph::new(line), layout[1]);
     }
@@ -369,25 +363,40 @@ fn render_session(frame: &mut Frame, area: Rect, app: &App) -> usize {
         ActiveTab::Transmit => render_tx_tab(frame, layout[3], view, app.lang),
     };
 
-    let footer_str = match app.active_tab {
-        ActiveTab::LiveFrames => text.session_footer_live,
-        ActiveTab::PerId => text.session_footer_per_id,
-        ActiveTab::Transmit => text.session_footer_tx,
-    };
-    let footer = Paragraph::new(truncate_to_width(footer_str, usize::from(layout[4].width)))
+    let footer = Paragraph::new(footer_str)
+        .wrap(Wrap { trim: true })
         .style(Style::default().fg(Color::Black).bg(Color::Gray));
     frame.render_widget(footer, layout[4]);
 
     table_height
 }
 
-fn render_status_header(frame: &mut Frame, area: Rect, view: &LiveSessionView, lang: Lang) {
-    let line1 = build_status_line1(view, lang);
-    let line2 = build_status_line2(view, lang, usize::from(area.width));
-    frame.render_widget(Paragraph::new(vec![line1, line2]), area);
+fn build_status_header(view: &LiveSessionView, lang: Lang, width: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        build_status_line1(view, lang, width),
+        build_status_line2(view, lang),
+    ];
+    if view.filter.is_active() {
+        let filter = format!(
+            "[F:{} ({})]",
+            view.filter.summary(),
+            lang.text().badge_filter_display_only
+        );
+        lines.push(Line::styled(
+            truncate_to_width(&filter, width),
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if view.recording.status != RecordingStatus::Idle {
+        let (summary, style) = format_recording_badge(view, lang);
+        lines.push(Line::styled(truncate_to_width(&summary, width), style));
+    }
+    lines
 }
 
-fn build_status_line1(view: &LiveSessionView, lang: Lang) -> Line<'static> {
+fn build_status_line1(view: &LiveSessionView, lang: Lang, width: usize) -> Line<'static> {
     let text = lang.text();
     let timing = if view.is_socketcan() {
         "sys".to_owned()
@@ -455,21 +464,29 @@ fn build_status_line1(view: &LiveSessionView, lang: Lang) -> Line<'static> {
         Some(CanState::Stopped) | None => Style::default().fg(Color::DarkGray),
     };
 
-    Line::from(vec![
-        Span::styled(
-            format!("{} ({timing}) ", view.source),
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
+    let mut line = Line::from(vec![
         Span::styled(format!("[{mode_badge}]"), mode_style),
         Span::raw(" "),
         Span::styled(lang.session_state(view.state), state_style),
         Span::raw(format!(" | {}:", text.label_bus)),
         Span::styled(lang.can_state(view.bus.state), bus_state_style),
         Span::raw(format!(" TEC:{tec} REC:{rec}")),
-    ])
+    ]);
+    let available = width.saturating_sub(line.width() + 1);
+    if available > 0 {
+        let source = truncate_to_width(&format!("{} ({timing})", view.source), available);
+        line.spans.insert(
+            0,
+            Span::styled(
+                format!("{source} "),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        );
+    }
+    line
 }
 
-fn build_status_line2(view: &LiveSessionView, lang: Lang, max_w: usize) -> Line<'static> {
+fn build_status_line2(view: &LiveSessionView, lang: Lang) -> Line<'static> {
     let text = lang.text();
     let load_str = match view.bus.load {
         Some(BusLoad::DeviceReported(bp)) => format!("{:.1}%", f64::from(bp) / 100.0),
@@ -501,29 +518,17 @@ fn build_status_line2(view: &LiveSessionView, lang: Lang, max_w: usize) -> Line<
         ));
     }
 
-    if view.filter.is_active() {
-        spans.push(Span::styled(
-            format!(
-                "[F:{} ({})] ",
-                view.filter.summary(),
-                text.badge_filter_display_only
-            ),
-            Style::default()
-                .fg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    let (rec_summary, rec_style) = format_recording_badge(view, lang);
-    spans.push(Span::styled(
-        truncate_to_width(&rec_summary, max_w / 2),
-        rec_style,
-    ));
     Line::from(spans)
 }
 
 fn format_recording_badge(view: &LiveSessionView, lang: Lang) -> (String, Style) {
     let text = lang.text();
+    if let Some(error) = &view.recording.stop_error {
+        return (
+            format!("[{}:ERR {error}]", text.label_rec),
+            Style::default().fg(Color::Red),
+        );
+    }
     let fmt = lang.capture_format(view.recording.format);
     let path_name = view
         .recording
@@ -540,10 +545,7 @@ fn format_recording_badge(view: &LiveSessionView, lang: Lang) -> (String, Style)
             |n| n.to_string_lossy().into_owned(),
         );
     match &view.recording.status {
-        RecordingStatus::Idle => (
-            format!("{}:{}", text.label_rec, text.rec_idle),
-            Style::default().fg(Color::DarkGray),
-        ),
+        RecordingStatus::Idle => (String::new(), Style::default()),
         RecordingStatus::Starting => (
             format!(
                 "[{}:{fmt} {path_name} {}]",
@@ -580,6 +582,12 @@ fn format_recording_badge(view: &LiveSessionView, lang: Lang) -> (String, Style)
 fn collect_non_zero_losses(view: &LiveSessionView, lang: Lang) -> Vec<String> {
     let text = lang.text();
     let mut losses = Vec::new();
+    if view.totals.tx_missed_periods > 0 {
+        losses.push(format!(
+            "{}:{}",
+            text.loss_tx_missed_periods, view.totals.tx_missed_periods
+        ));
+    }
     if let Some(dev_drops) = view.bus.device_rx_drops
         && dev_drops > 0
     {
@@ -774,9 +782,9 @@ fn render_live_tab(frame: &mut Frame, area: Rect, view: &LiveSessionView, lang: 
                 text.col_data,
             ],
             vec![
-                Constraint::Length(3),
+                Constraint::Length(4),
                 Constraint::Length(8),
-                Constraint::Length(11),
+                Constraint::Length(13),
                 Constraint::Length(3),
                 Constraint::Min(10),
             ],
@@ -795,7 +803,7 @@ fn render_live_tab(frame: &mut Frame, area: Rect, view: &LiveSessionView, lang: 
             vec![
                 Constraint::Length(6),
                 Constraint::Length(11),
-                Constraint::Length(3),
+                Constraint::Length(4),
                 Constraint::Length(8),
                 Constraint::Length(14),
                 Constraint::Length(3),
@@ -832,7 +840,7 @@ fn build_live_row(ui_frame: &UiFrame, selected: bool, compact: bool) -> Row<'sta
     };
     let id = format_can_id(f);
     let flags = format_flags(f);
-    let dlc = f.data.len().to_string();
+    let dlc = display_dlc(f);
     let data = format_frame_payload(f);
 
     let base_style = if selected {
@@ -921,7 +929,7 @@ fn render_per_id_tab(frame: &mut Frame, area: Rect, view: &LiveSessionView, lang
             ],
             vec![
                 Constraint::Length(8),
-                Constraint::Length(3),
+                Constraint::Length(4),
                 Constraint::Length(6),
                 Constraint::Length(8),
                 Constraint::Min(16),
@@ -988,7 +996,7 @@ fn build_per_id_row(row: &IdRow, selected: bool, compact: bool) -> Row<'static> 
         ]
     } else {
         let flags = format_flags_short(&row.last_frame);
-        let dlc = row.last_frame.data.len().to_string();
+        let dlc = display_dlc(&row.last_frame);
         vec![
             Cell::from(id),
             Cell::from(kind),
@@ -1005,7 +1013,7 @@ fn build_per_id_row(row: &IdRow, selected: bool, compact: bool) -> Row<'static> 
 /// Format payload bytes for Per-ID view, highlighting changed bytes with BOTH
 /// bold+underline+color AND a `*` marker so changes are clear without relying on color alone.
 pub fn format_changed_bytes_line(row: &IdRow) -> Line<'static> {
-    let Some(data) = &row.last_data else {
+    let Some(data) = row.last_data.as_ref().filter(|_| !row.last_frame.rtr) else {
         return Line::from(Span::styled(
             format!("<RTR len={}>", row.last_frame.data.len()),
             Style::default().fg(Color::Magenta),
@@ -1087,7 +1095,7 @@ fn render_tx_tab(frame: &mut Frame, area: Rect, view: &LiveSessionView, lang: La
     let table = Table::new(
         rows,
         [
-            Constraint::Length(3),
+            Constraint::Length(4),
             Constraint::Min(14),
             Constraint::Length(8),
             Constraint::Length(6),
@@ -1248,6 +1256,7 @@ fn render_modal(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
             started_at,
             bus_closed,
             rec_pending,
+            ..
         } => {
             let elapsed = now.saturating_duration_since(*started_at);
             let rem_ms = QUIT_TIMEOUT
@@ -1647,6 +1656,11 @@ fn format_can_id(frame: &CanFrame) -> String {
     } else {
         format!("{:03X}", frame.id)
     }
+}
+
+fn display_dlc(frame: &CanFrame) -> String {
+    xcan_core::protocol::gs_usb::len_to_dlc(frame.data.len(), frame.fd)
+        .map_or_else(|_| "?".into(), |dlc| dlc.to_string())
 }
 
 fn format_flags(frame: &CanFrame) -> String {

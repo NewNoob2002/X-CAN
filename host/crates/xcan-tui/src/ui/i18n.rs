@@ -240,6 +240,13 @@ impl Lang {
         }
     }
 
+    pub fn err_edit_running_count(self) -> &'static str {
+        match self {
+            Self::En => "Stop the job before changing its count",
+            Self::Zh => "请先停止任务，再修改发送次数",
+        }
+    }
+
     pub fn err_invalid_filter_id(self) -> &'static str {
         match self {
             Self::En => "Invalid filter ID (hex 0..=1FFFFFFF)",
@@ -307,7 +314,6 @@ pub struct Text {
     pub label_sample_point: &'static str,
     pub label_data_sample_point: &'static str,
     pub label_mode: &'static str,
-    pub label_jcan_termination: &'static str,
     pub value_classic_off: &'static str,
     pub value_same_as_nominal: &'static str,
     pub mode_normal_long: &'static str,
@@ -315,8 +321,6 @@ pub struct Text {
     pub mode_normal_badge: &'static str,
     pub mode_listen_only_badge: &'static str,
     pub mode_system_badge: &'static str,
-    pub value_on: &'static str,
-    pub value_off: &'static str,
     pub setup_footer: &'static str,
     // Main tabs & views
     pub tab_live: &'static str,
@@ -343,7 +347,6 @@ pub struct Text {
     pub label_bus: &'static str,
     pub label_load: &'static str,
     pub label_rec: &'static str,
-    pub rec_idle: &'static str,
     pub rec_starting: &'static str,
     pub rec_recording: &'static str,
     pub rec_flushing: &'static str,
@@ -356,6 +359,7 @@ pub struct Text {
     pub loss_recording: &'static str,
     pub loss_jcan_tx: &'static str,
     pub loss_tx_fail: &'static str,
+    pub loss_tx_missed_periods: &'static str,
     pub loss_io_err: &'static str,
     pub banner_bus_off: &'static str,
     pub banner_stopped: &'static str,
@@ -426,7 +430,6 @@ const EN: Text = Text {
     label_sample_point: "Sample point (‰)",
     label_data_sample_point: "Data sample pt (‰)",
     label_mode: "Mode",
-    label_jcan_termination: "JCAN termination",
     value_classic_off: "Off (Classic CAN)",
     value_same_as_nominal: "Same as nominal",
     mode_normal_long: "Normal (ACK enabled)",
@@ -434,8 +437,6 @@ const EN: Text = Text {
     mode_normal_badge: "NORMAL (ACK)",
     mode_listen_only_badge: "LISTEN-ONLY",
     mode_system_badge: "SYSTEM",
-    value_on: "On (120 Ω)",
-    value_off: "Off",
     setup_footer: "↑↓:Select  Tab:Settings  ←→/Space:Change  r:Refresh  Enter:Open  ?:Help  q:Quit",
     tab_live: "1:Frames",
     tab_per_id: "2:Per-ID",
@@ -460,7 +461,6 @@ const EN: Text = Text {
     label_bus: "Bus",
     label_load: "Load",
     label_rec: "Rec",
-    rec_idle: "Off",
     rec_starting: "Starting...",
     rec_recording: "REC",
     rec_flushing: "Flushing...",
@@ -473,6 +473,7 @@ const EN: Text = Text {
     loss_recording: "rec",
     loss_jcan_tx: "jcan-tx",
     loss_tx_fail: "tx-fail",
+    loss_tx_missed_periods: "missed-periods",
     loss_io_err: "io-err",
     banner_bus_off: "BUS-OFF: Press [R] to manually restart channel (never auto-restarts)",
     banner_stopped: "CHANNEL STOPPED: Press [R] to restart or [S] to change source",
@@ -520,7 +521,7 @@ const EN: Text = Text {
     modal_start_job_title: "Confirm Periodic Send",
     modal_help_title: "Key Reference",
     modal_quitting_title: "Closing Session",
-    modal_confirm_hint: "y/Enter: Confirm   n/Esc: Cancel",
+    modal_confirm_hint: "y: Confirm   n/Esc: Cancel",
     modal_form_hint: "↑↓/Tab: Field  ←→: Toggle  Enter: Confirm  Esc: Cancel",
     modal_filter_hint: "↑↓/Tab: Field  ←→: Toggle  Enter: Apply  Ctrl-U: Clear  Esc: Cancel",
     help_body: "Views: Tab or 1 (Frames), 2 (Per-ID), 3 (Transmit)\n\
@@ -546,7 +547,6 @@ const ZH: Text = Text {
     label_sample_point: "标称采样点 (‰)",
     label_data_sample_point: "数据采样点 (‰)",
     label_mode: "工作模式",
-    label_jcan_termination: "JCAN 终端电阻",
     value_classic_off: "关闭（经典 CAN）",
     value_same_as_nominal: "同标称采样点",
     mode_normal_long: "正常模式（发送 ACK）",
@@ -554,8 +554,6 @@ const ZH: Text = Text {
     mode_normal_badge: "正常(ACK)",
     mode_listen_only_badge: "只听模式",
     mode_system_badge: "系统配置",
-    value_on: "开启 (120 Ω)",
-    value_off: "关闭",
     setup_footer: "↑↓:选择  Tab:切换参数  ←→/空格:调整  r:刷新  Enter:打开  ?:帮助  q:退出",
     tab_live: "1:实时帧",
     tab_per_id: "2:按 ID",
@@ -580,7 +578,6 @@ const ZH: Text = Text {
     label_bus: "总线",
     label_load: "负载",
     label_rec: "录制",
-    rec_idle: "未录制",
     rec_starting: "启动中...",
     rec_recording: "录制中",
     rec_flushing: "刷盘中...",
@@ -593,6 +590,7 @@ const ZH: Text = Text {
     loss_recording: "录制",
     loss_jcan_tx: "JCAN发送",
     loss_tx_fail: "发送失败",
+    loss_tx_missed_periods: "错过周期",
     loss_io_err: "I/O错误",
     banner_bus_off: "总线关闭 (Bus-Off)：按 [R] 手动重启通道（不会自动恢复）",
     banner_stopped: "通道已停止：按 [R] 重启通道，或按 [S] 切换数据源",
@@ -640,7 +638,7 @@ const ZH: Text = Text {
     modal_start_job_title: "确认启动周期发送",
     modal_help_title: "快捷键说明",
     modal_quitting_title: "正在退出",
-    modal_confirm_hint: "y/Enter: 确认   n/Esc: 取消",
+    modal_confirm_hint: "y: 确认   n/Esc: 取消",
     modal_form_hint: "↑↓/Tab: 切换项  ←→: 切换值  Enter: 确认  Esc: 取消",
     modal_filter_hint: "↑↓/Tab: 切换项  ←→: 切换值  Enter: 应用  Ctrl-U: 清空  Esc: 取消",
     help_body: "视图切换：Tab 或 1（实时帧）、2（按 ID）、3（发送任务）\n\

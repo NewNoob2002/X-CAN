@@ -25,12 +25,7 @@ use crate::ui::text::TextInput;
 
 impl App {
     /// Handle a crossterm key event. Ignores non-Press events (fixes Windows double-input).
-    pub fn handle_key(
-        &mut self,
-        key: KeyEvent,
-        now: Instant,
-        path_exists: &dyn Fn(&Path) -> bool,
-    ) -> Vec<Action> {
+    pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Vec<Action> {
         if key.kind != KeyEventKind::Press {
             return Vec::new();
         }
@@ -38,7 +33,7 @@ impl App {
             return self.request_quit(now, true);
         }
         if !matches!(self.modal, Modal::None) {
-            return self.handle_modal_key(key, now, path_exists);
+            return self.handle_modal_key(key);
         }
         match self.screen {
             Screen::Setup => self.handle_setup_key(key),
@@ -48,8 +43,14 @@ impl App {
 
     /// Initiate graceful quit (or force exit if already quitting and `from_ctrl_c`).
     pub fn request_quit(&mut self, now: Instant, from_ctrl_c: bool) -> Vec<Action> {
-        if let Modal::Quitting { .. } = self.modal {
-            if from_ctrl_c {
+        if let Modal::Quitting {
+            return_to_setup, ..
+        } = &mut self.modal
+        {
+            if *return_to_setup {
+                *return_to_setup = false;
+            } else if from_ctrl_c {
+                self.last_status_notice = Some("session shutdown interrupted".into());
                 self.should_exit = true;
             }
             return Vec::new();
@@ -58,6 +59,10 @@ impl App {
             self.should_exit = true;
             return Vec::new();
         }
+        self.begin_close(now, false)
+    }
+
+    fn begin_close(&mut self, now: Instant, return_to_setup: bool) -> Vec<Action> {
         let rec_pending = self
             .session
             .as_ref()
@@ -71,8 +76,9 @@ impl App {
             started_at: now,
             bus_closed: false,
             rec_pending,
+            return_to_setup,
         };
-        vec![Action::BeginQuit]
+        vec![Action::CloseSession]
     }
 
     /// Apply a freshly polled `SessionBatch` to the active session view.
@@ -231,12 +237,57 @@ impl App {
         }
     }
 
-    pub fn on_periodic_updated(&mut self, slot: u64, result: xcan_core::Result<()>) {
+    pub fn on_periodic_updated(
+        &mut self,
+        slot: u64,
+        job_id: JobId,
+        frame: CanFrame,
+        period: Duration,
+        result: xcan_core::Result<()>,
+    ) {
         if let Some(view) = &mut self.session
-            && let Err(error) = result
-            && let Some(entry) = view.periodic_jobs.iter_mut().find(|j| j.slot == slot)
+            && let Some(entry) = view
+                .periodic_jobs
+                .iter_mut()
+                .find(|j| j.slot == slot && j.job_id == Some(job_id))
         {
-            entry.last_error = Some(error.to_string());
+            match result {
+                Ok(()) => {
+                    entry.frame = frame;
+                    entry.period_ms =
+                        u64::try_from(period.as_millis()).expect("validated UI period fits u64");
+                    entry.last_error = None;
+                }
+                Err(error) => entry.last_error = Some(error.to_string()),
+            }
+        }
+    }
+
+    pub fn on_periodic_stopped(
+        &mut self,
+        slot: u64,
+        job_id: Option<JobId>,
+        delete: bool,
+        result: xcan_core::Result<()>,
+    ) {
+        let Some(view) = &mut self.session else {
+            return;
+        };
+        if let Some(index) = view
+            .periodic_jobs
+            .iter()
+            .position(|j| j.slot == slot && (j.job_id.is_none() || j.job_id == job_id))
+        {
+            match result {
+                Ok(()) | Err(XcanError::JobNotFound) if delete => {
+                    view.periodic_jobs.remove(index);
+                    view.tx_selected = view
+                        .tx_selected
+                        .min(view.periodic_jobs.len().saturating_sub(1));
+                }
+                Ok(()) | Err(XcanError::JobNotFound) => {}
+                Err(error) => view.periodic_jobs[index].last_error = Some(error.to_string()),
+            }
         }
     }
 
@@ -257,12 +308,17 @@ impl App {
     }
 
     pub fn on_recording_started(&mut self, result: xcan_core::Result<()>) {
+        if self.is_quitting() {
+            return;
+        }
         let Some(view) = &mut self.session else {
             return;
         };
         match result {
             Ok(()) => {
-                view.recording.status = RecordingStatus::Recording;
+                if view.recording.status == RecordingStatus::Starting {
+                    view.recording.status = RecordingStatus::Recording;
+                }
             }
             Err(XcanError::Recording(io_err)) if io_err.kind() == io::ErrorKind::AlreadyExists => {
                 view.recording.status = RecordingStatus::Idle;
@@ -279,23 +335,29 @@ impl App {
         }
     }
 
-    pub fn on_recording_finished(&mut self, result: xcan_core::Result<u64>) {
+    pub fn on_recording_stop_busy(&mut self, error: &XcanError) {
         if let Some(view) = &mut self.session {
+            view.recording.status = RecordingStatus::Recording;
+            view.recording.stop_error = Some(error.to_string());
+        }
+    }
+
+    pub fn on_recording_finished(&mut self, result: xcan_core::Result<u64>) {
+        if self.is_quitting()
+            && let Err(error) = &result
+        {
+            self.last_status_notice = Some(error.to_string());
+        }
+        if let Some(view) = &mut self.session {
+            view.recording.stop_error = None;
             view.recording.status = match result {
                 Ok(written) => RecordingStatus::Stopped { written },
                 Err(error) => RecordingStatus::Error(error.to_string()),
             };
         }
-        if let Modal::Quitting {
-            bus_closed,
-            rec_pending,
-            ..
-        } = &mut self.modal
-        {
+        if let Modal::Quitting { rec_pending, .. } = &mut self.modal {
             *rec_pending = false;
-            if *bus_closed {
-                self.should_exit = true;
-            }
+            self.finish_close();
         }
     }
 
@@ -303,14 +365,26 @@ impl App {
         if let Err(error) = result {
             self.last_status_notice = Some(error.to_string());
         }
-        if let Modal::Quitting {
-            bus_closed,
-            rec_pending,
-            ..
-        } = &mut self.modal
-        {
+        if let Modal::Quitting { bus_closed, .. } = &mut self.modal {
             *bus_closed = true;
-            if !*rec_pending {
+            self.finish_close();
+        }
+    }
+
+    fn finish_close(&mut self) {
+        if let Modal::Quitting {
+            bus_closed: true,
+            rec_pending: false,
+            return_to_setup,
+            ..
+        } = self.modal
+        {
+            if return_to_setup {
+                self.session = None;
+                self.screen = Screen::Setup;
+                self.modal = Modal::None;
+                self.setup.error = self.last_status_notice.take();
+            } else {
                 self.should_exit = true;
             }
         }
@@ -318,16 +392,10 @@ impl App {
 
     /// Periodic tick for checking bounded shutdown timeout.
     pub fn on_tick(&mut self, now: Instant) {
-        if let Modal::Quitting {
-            started_at,
-            bus_closed,
-            rec_pending,
-        } = self.modal
-            && ((bus_closed && !rec_pending) || now.duration_since(started_at) >= QUIT_TIMEOUT)
+        if let Modal::Quitting { started_at, .. } = self.modal
+            && now.duration_since(started_at) >= QUIT_TIMEOUT
         {
-            if !bus_closed || rec_pending {
-                self.quit_timed_out = true;
-            }
+            self.quit_timed_out = true;
             self.should_exit = true;
         }
     }
@@ -467,9 +535,6 @@ impl App {
             4 => {
                 self.setup.usb.listen_only = !self.setup.usb.listen_only;
             }
-            5 if self.setup.is_jcan() => {
-                self.setup.usb.jcan_termination = !self.setup.usb.jcan_termination;
-            }
             _ => {}
         }
     }
@@ -523,19 +588,13 @@ impl App {
                 self.active_tab = ActiveTab::Transmit;
                 return Vec::new();
             }
-            KeyCode::Char('S') => {
-                self.session = None;
-                self.screen = Screen::Setup;
-                let mut actions = vec![Action::CloseSessionForSetup];
-                if self.setup.sources.is_empty() && !self.setup.scanning {
-                    self.setup.scanning = true;
-                    actions.push(Action::ScanSources);
-                }
-                return actions;
-            }
+            KeyCode::Char('S') => return self.begin_close(now, true),
             KeyCode::Char('R') => {
                 if let Some(view) = &self.session
-                    && matches!(view.state, SessionState::BusOff | SessionState::Stopped)
+                    && matches!(
+                        view.state,
+                        SessionState::Running | SessionState::BusOff | SessionState::Stopped
+                    )
                     && !view.restarting
                 {
                     self.modal = Modal::RestartConfirm;
@@ -578,6 +637,7 @@ impl App {
             return Vec::new();
         };
         if view.recording.is_active() {
+            view.recording.stop_error = None;
             view.recording.status = RecordingStatus::Flushing;
             return vec![Action::StopRecording];
         }
@@ -709,24 +769,19 @@ impl App {
                 }
                 Vec::new()
             }
-            KeyCode::Char('x') => {
-                // Stopping a running job never puts frames on the bus.
-                if let Some(entry) = view.periodic_jobs.get_mut(view.tx_selected)
-                    && let Some(job_id) = entry.job_id.take()
-                {
-                    entry.status = JobStatus::Stopped;
-                    return vec![Action::StopPeriodic { job_id }];
-                }
-                Vec::new()
-            }
-            KeyCode::Char('d') => {
-                if view.tx_selected < view.periodic_jobs.len() {
-                    let removed = view.periodic_jobs.remove(view.tx_selected);
-                    if view.tx_selected > 0 && view.tx_selected >= view.periodic_jobs.len() {
-                        view.tx_selected -= 1;
+            KeyCode::Char('x' | 'd') => {
+                let delete = key.code == KeyCode::Char('d');
+                if let Some(entry) = view.periodic_jobs.get(view.tx_selected) {
+                    let slot = entry.slot;
+                    if let Some(job_id) = entry.job_id {
+                        return vec![Action::StopPeriodic {
+                            slot,
+                            job_id,
+                            delete,
+                        }];
                     }
-                    if let Some(job_id) = removed.job_id {
-                        return vec![Action::StopPeriodic { job_id }];
+                    if delete {
+                        self.on_periodic_stopped(slot, None, true, Ok(()));
                     }
                 }
                 Vec::new()
@@ -735,12 +790,7 @@ impl App {
         }
     }
 
-    fn handle_modal_key(
-        &mut self,
-        key: KeyEvent,
-        _now: Instant,
-        path_exists: &dyn Fn(&Path) -> bool,
-    ) -> Vec<Action> {
+    fn handle_modal_key(&mut self, key: KeyEvent) -> Vec<Action> {
         match &mut self.modal {
             Modal::None | Modal::Quitting { .. } => Vec::new(),
             Modal::Help => {
@@ -753,7 +803,7 @@ impl App {
                 Vec::new()
             }
             Modal::RestartConfirm => match key.code {
-                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                KeyCode::Char('y' | 'Y') => {
                     self.modal = Modal::None;
                     if let Some(view) = &mut self.session {
                         view.restarting = true;
@@ -770,7 +820,7 @@ impl App {
             Modal::StartJobConfirm { slot } => {
                 let slot = *slot;
                 match key.code {
-                    KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                    KeyCode::Char('y' | 'Y') => {
                         self.modal = Modal::None;
                         self.start_periodic_slot(slot)
                     }
@@ -785,7 +835,7 @@ impl App {
                 let path = path.clone();
                 let format = *format;
                 match key.code {
-                    KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                    KeyCode::Char('y' | 'Y') => {
                         self.modal = Modal::None;
                         self.emit_start_recording(path, format, true)
                     }
@@ -803,7 +853,7 @@ impl App {
             }
             Modal::Filter(_) => self.handle_filter_modal_key(key),
             Modal::Tx(_) => self.handle_tx_modal_key(key),
-            Modal::Record(_) => self.handle_record_modal_key(key, path_exists),
+            Modal::Record(_) => self.handle_record_modal_key(key),
         }
     }
 
@@ -926,30 +976,38 @@ impl App {
                 }
             };
             // Check FD/mode if starting or updating a running job; editing a stopped job is allowed.
-            let is_running_edit = editing_slot.is_some_and(|slot| {
-                self.session.as_ref().is_some_and(|view| {
+            let running = editing_slot.and_then(|slot| {
+                self.session.as_ref().and_then(|view| {
                     view.periodic_jobs
                         .iter()
-                        .any(|j| j.slot == slot && j.job_id.is_some())
+                        .find(|job| job.slot == slot && job.job_id.is_some())
                 })
             });
-            if is_running_edit
-                && let Err(error) = check_can_transmit(self.session.as_ref(), &parsed_frame, lang)
-            {
-                if let Modal::Tx(form) = &mut self.modal {
-                    form.error = Some(error);
+            if let Some(job) = running {
+                if count_opt != job.count {
+                    form.error = Some(lang.err_edit_running_count().to_owned());
+                    return Vec::new();
                 }
-                return Vec::new();
+                if let Err(error) = check_can_transmit(self.session.as_ref(), &parsed_frame, lang) {
+                    form.error = Some(error);
+                    return Vec::new();
+                }
             }
             self.modal = Modal::None;
             return self.commit_periodic_form(editing_slot, parsed_frame, period_ms, count_opt);
         }
 
         // Single send.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|view| matches!(view.single_tx, SingleTxStatus::Sending { .. }))
+        {
+            form.error = Some(lang.text().tx_sending.to_owned());
+            return Vec::new();
+        }
         if let Err(error) = check_can_transmit(self.session.as_ref(), &parsed_frame, lang) {
-            if let Modal::Tx(form) = &mut self.modal {
-                form.error = Some(error);
-            }
+            form.error = Some(error);
             return Vec::new();
         }
         self.modal = Modal::None;
@@ -973,10 +1031,6 @@ impl App {
         };
         if let Some(slot) = editing_slot {
             if let Some(entry) = view.periodic_jobs.iter_mut().find(|j| j.slot == slot) {
-                entry.frame = frame.clone();
-                entry.period_ms = period_ms;
-                entry.count = count;
-                entry.last_error = None;
                 if let Some(job_id) = entry.job_id {
                     return vec![Action::UpdatePeriodic {
                         slot,
@@ -985,6 +1039,10 @@ impl App {
                         period: Duration::from_millis(period_ms),
                     }];
                 }
+                entry.frame = frame;
+                entry.period_ms = period_ms;
+                entry.count = count;
+                entry.last_error = None;
             }
             return Vec::new();
         }
@@ -1032,11 +1090,7 @@ impl App {
         }]
     }
 
-    fn handle_record_modal_key(
-        &mut self,
-        key: KeyEvent,
-        path_exists: &dyn Fn(&Path) -> bool,
-    ) -> Vec<Action> {
+    fn handle_record_modal_key(&mut self, key: KeyEvent) -> Vec<Action> {
         let lang = self.lang;
         let Modal::Record(form) = &mut self.modal else {
             return Vec::new();
@@ -1058,13 +1112,8 @@ impl App {
                 }
                 let path = Path::new(raw).to_path_buf();
                 let format = form.format;
-                if path_exists(&path) {
-                    self.modal = Modal::OverwriteConfirm { path, format };
-                    Vec::new()
-                } else {
-                    self.modal = Modal::None;
-                    self.emit_start_recording(path, format, false)
-                }
+                self.modal = Modal::None;
+                self.emit_start_recording(path, format, false)
             }
             _ => {
                 form.error = None;
@@ -1099,6 +1148,7 @@ impl App {
         if let Some(view) = &mut self.session {
             view.recording.path = Some(path.clone());
             view.recording.format = format;
+            view.recording.stop_error = None;
             view.recording.status = RecordingStatus::Starting;
         }
         vec![Action::StartRecording(RecordingConfig {
@@ -1113,21 +1163,21 @@ fn toggle_pause(view: &mut LiveSessionView) {
     if view.paused {
         view.paused = false;
         view.paused_frames = None;
+        view.paused_frame_indices.clear();
         view.paused_ids = None;
+        view.paused_id_source.clear();
         view.follow_newest = true;
         let len = view.visible_live_len();
         view.live_selected = len.saturating_sub(1);
     } else {
         view.paused = true;
         view.follow_newest = false;
-        let snapshot: Vec<UiFrame> = if view.filter.is_active() {
-            view.filtered_frames.iter().cloned().collect()
-        } else {
-            view.live_frames.iter().cloned().collect()
-        };
-        let len = snapshot.len();
-        view.paused_frames = Some(snapshot);
-        view.paused_ids = Some(view.id_rows_cache.clone());
+        view.paused_frames = Some(view.live_frames.iter().cloned().collect());
+        view.paused_id_source = view.id_map.values().cloned().collect();
+        view.paused_id_source
+            .sort_by_key(|row| (row.id, row.extended));
+        view.rebuild_pause_filter();
+        let len = view.visible_live_len();
         if len == 0 {
             view.live_selected = 0;
         } else if view.live_selected >= len {
@@ -1141,7 +1191,9 @@ fn clear_views(view: &mut LiveSessionView) {
     view.filtered_frames.clear();
     if view.paused {
         view.paused_frames = Some(Vec::new());
+        view.paused_frame_indices.clear();
         view.paused_ids = Some(Vec::new());
+        view.paused_id_source.clear();
     }
     view.live_selected = 0;
     for (&key, row) in &view.id_map {
@@ -1162,14 +1214,7 @@ fn apply_display_filter(view: &mut LiveSessionView, active: ActiveFilter) {
             }
         }
     }
-    if view.paused {
-        let snapshot: Vec<UiFrame> = if view.filter.is_active() {
-            view.filtered_frames.iter().cloned().collect()
-        } else {
-            view.live_frames.iter().cloned().collect()
-        };
-        view.paused_frames = Some(snapshot);
-    }
+    view.rebuild_pause_filter();
     let len = view.visible_live_len();
     if len == 0 {
         view.live_selected = 0;
@@ -1179,9 +1224,6 @@ fn apply_display_filter(view: &mut LiveSessionView, active: ActiveFilter) {
         view.live_selected = view.live_selected.min(len - 1);
     }
     view.rebuild_id_cache();
-    if view.paused {
-        view.paused_ids = Some(view.id_rows_cache.clone());
-    }
 }
 
 fn handle_text_input_key(input: &mut TextInput, key: KeyEvent) {
@@ -1303,7 +1345,12 @@ pub fn parse_filter_form(form: &FilterForm, lang: Lang) -> Result<ActiveFilter, 
         }
         None
     } else {
-        let id = parse_hex_u32(id_text, 0x1fff_ffff)
+        let max_id = if id_type == Some(false) {
+            0x7ff
+        } else {
+            0x1fff_ffff
+        };
+        let id = parse_hex_u32(id_text, max_id)
             .ok_or_else(|| lang.err_invalid_filter_id().to_owned())?;
         let mask = if mask_text.is_empty() {
             if id_type == Some(false) {

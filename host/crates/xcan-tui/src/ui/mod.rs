@@ -9,9 +9,9 @@ pub(crate) mod update;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Stdout};
 use std::panic;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -26,7 +26,8 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use xcan_core::session::{PeriodicJob, Session, Source, Ticket, list_sources};
+use xcan_core::CanFrame;
+use xcan_core::session::{JobId, PeriodicJob, Session, Source, Ticket, list_sources};
 
 use crate::CliResult;
 use crate::ui::i18n::{Lang, LangArg};
@@ -56,6 +57,14 @@ pub(crate) fn run(lang_arg: LangArg, serial: Option<&str>) -> CliResult {
 
     let result = event_loop(&mut guard.terminal, &mut app, &mut runtime, &interrupted);
     drop(guard);
+    if result.is_err() {
+        runtime.execute(app.request_quit(Instant::now(), false), &mut app);
+        while !app.should_exit {
+            runtime.poll(&mut app);
+            app.on_tick(Instant::now());
+            thread::sleep(INPUT_POLL_SLICE);
+        }
+    }
 
     if app.quit_timed_out {
         eprintln!("warning: session shutdown timed out; terminal restored");
@@ -103,16 +112,20 @@ fn event_loop(
             next_draw = draw_now + REDRAW_INTERVAL;
         }
 
-        let wait = next_draw
-            .saturating_duration_since(Instant::now())
-            .min(INPUT_POLL_SLICE);
+        let wait = if dirty {
+            next_draw
+                .saturating_duration_since(Instant::now())
+                .min(INPUT_POLL_SLICE)
+        } else {
+            INPUT_POLL_SLICE
+        };
         if event::poll(wait)? {
             // Drain ready input events without starving redraws.
             let mut drained = 0usize;
             loop {
                 match event::read()? {
                     Event::Key(key) => {
-                        let actions = app.handle_key(key, Instant::now(), &Path::exists);
+                        let actions = app.handle_key(key, Instant::now());
                         runtime.execute(actions, app);
                         dirty = true;
                     }
@@ -137,14 +150,23 @@ struct ActivePeriodic {
     job: PeriodicJob,
 }
 
+struct PeriodicUpdate {
+    slot: u64,
+    job_id: JobId,
+    frame: CanFrame,
+    period: Duration,
+    ticket: Ticket<()>,
+}
+
 /// Non-blocking bridge between pure [`App`] state and `xcan-core` background threads.
 struct Runtime {
     scan_rx: Option<Receiver<xcan_core::Result<Vec<Source>>>>,
     session: Option<Session>,
-    close_rx: Option<Receiver<xcan_core::Result<()>>>,
+    closing_session: bool,
     single_tx: Option<Ticket<()>>,
     periodic_jobs: Vec<ActivePeriodic>,
-    periodic_updates: Vec<(u64, Ticket<()>)>,
+    periodic_updates: VecDeque<PeriodicUpdate>,
+    periodic_stops: Vec<(u64, JobId, bool, Ticket<()>)>,
     restart_ticket: Option<Ticket<()>>,
     recording_started: Option<Ticket<()>>,
     recording_finished: Option<Ticket<u64>>,
@@ -156,10 +178,11 @@ impl Runtime {
         Self {
             scan_rx: None,
             session: None,
-            close_rx: None,
+            closing_session: false,
             single_tx: None,
             periodic_jobs: Vec::new(),
-            periodic_updates: Vec::new(),
+            periodic_updates: VecDeque::new(),
+            periodic_stops: Vec::new(),
             restart_ticket: None,
             recording_started: None,
             recording_finished: None,
@@ -179,10 +202,10 @@ impl Runtime {
         match action {
             Action::ScanSources => self.spawn_scan(),
             Action::OpenSession(config) => self.open_session(config, app),
-            Action::CloseSessionForSetup => self.detach_session_for_close(false),
-            Action::BeginQuit => {
-                if self.session.is_some() {
-                    self.detach_session_for_close(true);
+            Action::CloseSession => {
+                if let Some(session) = &self.session {
+                    session.request_close();
+                    self.closing_session = true;
                 } else {
                     app.on_session_closed(Ok(()));
                 }
@@ -217,15 +240,32 @@ impl Runtime {
                 period,
             } => {
                 if let Some(session) = &self.session {
-                    match session.update_periodic(job_id, frame, period) {
-                        Ok(ticket) => self.periodic_updates.push((slot, ticket)),
-                        Err(error) => app.on_periodic_updated(slot, Err(error)),
+                    match session.update_periodic(job_id, frame.clone(), period) {
+                        Ok(ticket) => self.periodic_updates.push_back(PeriodicUpdate {
+                            slot,
+                            job_id,
+                            frame,
+                            period,
+                            ticket,
+                        }),
+                        Err(error) => {
+                            app.on_periodic_updated(slot, job_id, frame, period, Err(error));
+                        }
                     }
                 }
             }
-            Action::StopPeriodic { job_id } => {
+            Action::StopPeriodic {
+                slot,
+                job_id,
+                delete,
+            } => {
                 if let Some(session) = &self.session {
-                    let _ = session.stop_periodic(job_id);
+                    match session.stop_periodic(job_id) {
+                        Ok(ticket) => self.periodic_stops.push((slot, job_id, delete, ticket)),
+                        Err(error) => {
+                            app.on_periodic_stopped(slot, Some(job_id), delete, Err(error));
+                        }
+                    }
                 }
             }
             Action::RestartBus => match self.session.as_ref().map(Session::restart) {
@@ -244,15 +284,17 @@ impl Runtime {
                 }
             }
             Action::StopRecording => {
-                if let Some(session) = &self.session {
-                    let _ = session.stop_recording();
+                if let Some(session) = &self.session
+                    && let Err(error @ xcan_core::XcanError::SessionBusy) = session.stop_recording()
+                {
+                    app.on_recording_stop_busy(&error);
                 }
             }
         }
     }
 
     fn open_session(&mut self, config: xcan_core::session::SessionConfig, app: &mut App) {
-        self.detach_session_for_close(false);
+        debug_assert!(self.session.is_none());
         match Session::open(config) {
             Ok(session) => self.session = Some(session),
             Err(error) => {
@@ -274,44 +316,23 @@ impl Runtime {
             });
     }
 
-    fn detach_session_for_close(&mut self, track_close: bool) {
-        self.single_tx = None;
-        self.periodic_updates.clear();
-        self.restart_ticket = None;
-        self.recording_started = None;
-        let active_jobs = std::mem::take(&mut self.periodic_jobs);
-
-        if let Some(session) = self.session.take() {
-            for entry in &active_jobs {
-                let _ = session.stop_periodic(entry.job.id);
-            }
-            if self.recording_finished.is_some() {
-                let _ = session.stop_recording();
-            }
-            session.request_close();
-            if track_close {
-                let (tx, rx) = mpsc::sync_channel(1);
-                self.close_rx = Some(rx);
-                let _ = thread::Builder::new()
-                    .name("xcan-close".into())
-                    .spawn(move || {
-                        let _ = tx.send(session.close());
-                    });
-            } else {
-                self.recording_finished = None;
-                let _ = thread::Builder::new()
-                    .name("xcan-close".into())
-                    .spawn(move || {
-                        let _ = session.close();
-                    });
-            }
-        }
-    }
-
     /// Poll all asynchronous sources, tickets, and session batches without blocking.
     fn poll(&mut self, app: &mut App) -> bool {
         let mut changed = self.poll_background_channels(app);
         changed |= self.poll_tickets(app);
+        if self.closing_session
+            && let Some(result) = self.session.as_mut().and_then(Session::try_close)
+        {
+            self.closing_session = false;
+            self.session = None;
+            self.single_tx = None;
+            self.periodic_jobs.clear();
+            self.periodic_updates.clear();
+            self.periodic_stops.clear();
+            self.restart_ticket = None;
+            app.on_session_closed(result);
+            changed = true;
+        }
 
         // Poll session snapshot at most at the UI redraw cadence to avoid lock contention at 8000 fps.
         let now = Instant::now();
@@ -349,21 +370,6 @@ impl Runtime {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        if let Some(rx) = &self.close_rx {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.close_rx = None;
-                    app.on_session_closed(result);
-                    changed = true;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.close_rx = None;
-                    app.on_session_closed(Ok(()));
-                    changed = true;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
         changed
     }
 
@@ -390,17 +396,28 @@ impl Runtime {
             self.periodic_jobs.remove(idx);
         }
 
-        let mut done_updates = Vec::new();
-        for (idx, (slot, ticket)) in self.periodic_updates.iter_mut().enumerate() {
-            if let Some(result) = ticket.poll() {
-                app.on_periodic_updated(*slot, result);
-                done_updates.push(idx);
+        while let Some(update) = self.periodic_updates.front_mut()
+            && let Some(result) = update.ticket.poll()
+        {
+            let update = self.periodic_updates.pop_front().unwrap();
+            app.on_periodic_updated(
+                update.slot,
+                update.job_id,
+                update.frame,
+                update.period,
+                result,
+            );
+            changed = true;
+        }
+        self.periodic_stops
+            .retain_mut(|(slot, job_id, delete, ticket)| {
+                let Some(result) = ticket.poll() else {
+                    return true;
+                };
+                app.on_periodic_stopped(*slot, Some(*job_id), *delete, result);
                 changed = true;
-            }
-        }
-        for idx in done_updates.into_iter().rev() {
-            self.periodic_updates.remove(idx);
-        }
+                false
+            });
 
         if let Some(ticket) = &mut self.restart_ticket
             && let Some(result) = ticket.poll()
@@ -413,7 +430,7 @@ impl Runtime {
             && let Some(result) = ticket.poll()
         {
             self.recording_started = None;
-            if result.is_err() {
+            if result.is_err() && !app.is_quitting() {
                 self.recording_finished = None;
             }
             app.on_recording_started(result);
@@ -433,12 +450,7 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         if let Some(session) = self.session.take() {
-            session.request_close();
-            let _ = thread::Builder::new()
-                .name("xcan-close-drop".into())
-                .spawn(move || {
-                    let _ = session.close();
-                });
+            session.close_detached();
         }
     }
 }
@@ -451,21 +463,15 @@ impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen) {
-            let _ = disable_raw_mode();
-            return Err(err);
+        let entered = execute!(stdout, EnterAlternateScreen).and_then(|()| {
+            let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+            terminal.clear()?;
+            Ok(Self { terminal })
+        });
+        if entered.is_err() {
+            let _ = restore_terminal_raw();
         }
-        let backend = CrosstermBackend::new(stdout);
-        match Terminal::new(backend) {
-            Ok(mut terminal) => {
-                terminal.clear()?;
-                Ok(Self { terminal })
-            }
-            Err(err) => {
-                let _ = restore_terminal_raw();
-                Err(err)
-            }
-        }
+        entered
     }
 }
 
@@ -476,10 +482,10 @@ impl Drop for TerminalGuard {
 }
 
 fn restore_terminal_raw() -> io::Result<()> {
-    disable_raw_mode()?;
+    let raw_mode = disable_raw_mode();
     let mut stdout = io::stdout();
-    execute!(stdout, LeaveAlternateScreen, Show)?;
-    Ok(())
+    let screen = execute!(stdout, LeaveAlternateScreen, Show);
+    raw_mode.and(screen)
 }
 
 fn install_panic_hook() {
