@@ -16,7 +16,8 @@ boot_policy_decide (bool b_power_on, bool b_requested, uint32_t failures, bool b
     }
     if (!b_image_valid)
     {
-        return (boot_policy_result_t){ false, BOOT_REASON_INVALID_IMAGE, failures };
+        /* 失败次数属于已失效的镜像，重新写入的镜像应有完整的启动机会。 */
+        return (boot_policy_result_t){ false, BOOT_REASON_INVALID_IMAGE, 0U };
     }
     if (failures >= BOOT_FAILURE_LIMIT)
     {

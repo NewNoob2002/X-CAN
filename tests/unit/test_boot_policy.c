@@ -37,7 +37,7 @@ void test_boot_policy_all_boolean_combinations_and_failure_threshold (void)
             {
                 TEST_ASSERT_EQUAL(START[flags], result.b_start_app);
                 TEST_ASSERT_EQUAL_INT(REASONS[flags], result.reason);
-                uint32_t expected = (0U == flags) ? count : 0U;
+                uint32_t expected = 0U;
                 if (START[flags])
                 {
                     expected = (1U == flags) ? count + 1U : 1U;
