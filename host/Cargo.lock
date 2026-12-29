@@ -6012,6 +6012,7 @@ dependencies = [
  "sha2",
  "socketcan",
  "thiserror 2.0.27",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

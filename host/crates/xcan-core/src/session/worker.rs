@@ -21,6 +21,33 @@ const ECHO_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_JOBS: usize = 32;
 const MAX_IN_FLIGHT: usize = 32;
 
+#[cfg(windows)]
+struct PeriodicTimer {
+    requested: bool,
+}
+
+#[cfg(windows)]
+impl PeriodicTimer {
+    const RESOLUTION_MS: u32 = 1;
+
+    fn new() -> Self {
+        // SAFETY: WinMM accepts a resolution in milliseconds and retains no Rust references.
+        let requested =
+            unsafe { windows_sys::Win32::Media::timeBeginPeriod(Self::RESOLUTION_MS) } == 0;
+        Self { requested }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PeriodicTimer {
+    fn drop(&mut self) {
+        if self.requested {
+            // SAFETY: This balances the successful request made by this guard.
+            unsafe { windows_sys::Win32::Media::timeEndPeriod(Self::RESOLUTION_MS) };
+        }
+    }
+}
+
 pub(super) enum Command {
     Send(CanFrame, Reply<()>),
     StartJob {
@@ -158,6 +185,8 @@ impl Worker {
         self.set_state(SessionState::Running);
         let mut next_status = Instant::now();
         let mut submitted = false;
+        #[cfg(windows)]
+        let mut periodic_timer = None;
         while !self.is_closing() && !self.state.is_terminal() {
             // Neither a full command queue nor a full receive queue can starve the other.
             if let Ok(command) = self.commands.try_recv() {
@@ -178,12 +207,21 @@ impl Worker {
                 thread::sleep(POLL);
                 continue;
             }
+            #[cfg(windows)]
+            if self.jobs.is_empty() {
+                periodic_timer = None;
+            } else {
+                // WinUSB waits can otherwise round the 2 ms poll to a ~15.6 ms tick.
+                periodic_timer.get_or_insert_with(PeriodicTimer::new);
+            }
             self.receive(&mut *bus, if submitted { Duration::ZERO } else { POLL });
             if self.is_closing() || self.state.is_terminal() {
                 break;
             }
             submitted = self.dispatch(&mut *bus, Instant::now());
         }
+        #[cfg(windows)]
+        drop(periodic_timer);
         if self.state == SessionState::Disconnected {
             self.cancel_transmissions(|| XcanError::Disconnected {
                 operation: "waiting for CAN transmission".into(),
