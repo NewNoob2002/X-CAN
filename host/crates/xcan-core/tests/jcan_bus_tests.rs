@@ -406,6 +406,31 @@ fn echoes_sent_frames_and_delivers_received_ones() {
 }
 
 #[test]
+fn oversized_receipt_does_not_confirm_any_frame_and_requires_restart() {
+    let fake = Fake::new();
+    let mut bus = fake.open(CanModeFlags::default()).unwrap();
+    fake.device().acknowledge = false;
+    assert!(bus.try_send(&frame(1, &[])).unwrap());
+    fake.event(&[0xff, 0xb0, 2, 0]);
+    assert!(matches!(
+        bus.recv(Duration::ZERO),
+        Err(XcanError::TxUndrained)
+    ));
+    assert_eq!(bus.recv(Duration::ZERO).unwrap(), None);
+    assert!(matches!(
+        bus.try_send(&frame(2, &[])),
+        Err(XcanError::TxUndrained)
+    ));
+    assert_eq!(fake.device().sent.len(), 1);
+
+    bus.restart().unwrap();
+    fake.device().acknowledge = true;
+    assert!(bus.try_send(&frame(2, &[])).unwrap());
+    let echo = bus.recv(Duration::ZERO).unwrap().unwrap();
+    assert_eq!((echo.id, echo.direction), (2, FrameDirection::TxEcho));
+}
+
+#[test]
 fn never_overfills_the_queue_without_acknowledgement() {
     let fake = Fake::new();
     let mut bus = fake.open(CanModeFlags::default()).unwrap();
@@ -425,6 +450,40 @@ fn never_overfills_the_queue_without_acknowledgement() {
     // A node appears: all three go out and there is room again.
     fake.event(&[0xff, 0xb0, 3, 0]);
     bus.send(&frame(4, &[])).unwrap();
+}
+
+#[test]
+fn try_send_yields_at_full_queue_and_resumes_after_a_report() {
+    let fake = Fake::new();
+    let mut bus = fake.open(CanModeFlags::default()).unwrap();
+    fake.device().acknowledge = false;
+    for id in 0..3 {
+        assert!(bus.try_send(&frame(id, &[])).unwrap());
+    }
+    fake.device().events.push_back(hex(CLASSIC));
+    assert!(!bus.try_send(&frame(3, &[])).unwrap());
+    assert_eq!(fake.device().sent.len(), 3);
+    assert_eq!(
+        bus.recv(Duration::ZERO).unwrap(),
+        Some(frame(0x123, &[0xa1, 0xa2, 0xa3]))
+    );
+
+    fake.event(&[0xff, 0xb0, 3, 0]);
+    assert!(bus.try_send(&frame(3, &[])).unwrap());
+    assert_eq!(fake.device().sent.len(), 4);
+}
+
+#[test]
+fn try_send_does_not_fill_the_physical_queue_while_a_peer_is_active() {
+    let fake = Fake::new();
+    let mut bus = fake.open(CanModeFlags::default()).unwrap();
+    fake.device().acknowledge = false;
+    assert!(bus.try_send(&frame(1, &[])).unwrap());
+    fake.device().events.push_back(hex(CLASSIC));
+    assert!(!bus.try_send(&frame(2, &[])).unwrap());
+    assert_eq!(fake.device().sent.len(), 1);
+    fake.device().events.push_back(hex(ONE_DONE));
+    assert!(bus.try_send(&frame(2, &[])).unwrap());
 }
 
 #[test]
@@ -514,7 +573,8 @@ fn reports_bus_errors_only_on_request() {
         let report = bus.recv(Duration::ZERO).unwrap();
         assert_eq!(report.is_some(), berr_reporting);
         if let Some(report) = report {
-            assert_eq!((report.id, report.data[2]), (0x288, 0x04));
+            assert_eq!((report.id, report.data[2]), (0x88, 0x04));
+            assert_eq!(bus.status().unwrap().tx_errors, None);
         }
     }
 }

@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use crate::backend::gs_usb_bus::{BACKLOG_CAPACITY, ERROR_BUS_OFF, send_timeout};
 use crate::error::{Result, XcanError};
 use crate::protocol::jcan::{self, Event, TX_QUEUE_LEN};
+use crate::stream::FrameRing;
 use crate::transport::{BulkTransport, CanBus};
-use crate::types::{CanChannelConfig, CanFrame, CanState, FrameDirection};
+use crate::types::{BusLoad, BusStatus, CanChannelConfig, CanFrame, CanState, FrameDirection};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
 /// Full USB packets, longer than any response or event message seen.
@@ -16,6 +17,8 @@ const BUFFER_LEN: usize = 512;
 const DRAIN_IDLE: Duration = Duration::from_millis(20);
 const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 const SEND_POLL: Duration = Duration::from_millis(1);
+const TRY_SEND_DRAIN: Duration = Duration::from_millis(2);
+const TRY_SEND_COMMAND: Duration = Duration::from_millis(20);
 /// The device reports sent frames every 100 ms while it is sending.
 const DONE_FRESH: Duration = Duration::from_millis(150);
 const OTHER_TRAFFIC_RECENT: Duration = Duration::from_millis(5);
@@ -43,6 +46,8 @@ pub struct JcanBus<B: BulkTransport> {
     state: CanState,
     /// Transmit and receive error counters.
     counters: (u8, u8),
+    counters_reported: bool,
+    load: Option<(u16, Instant)>,
     /// Frames accepted by the device but not yet reported as sent.
     in_flight: VecDeque<CanFrame>,
     /// Estimated time at which each queued frame has left the device.
@@ -52,7 +57,9 @@ pub struct JcanBus<B: BulkTransport> {
     last_other_traffic: Option<Instant>,
     /// A bus error was seen since the last report of sent frames.
     disturbed: bool,
-    backlog: VecDeque<CanFrame>,
+    /// A receipt exceeded the number of submitted frames. Its source cannot be identified.
+    tx_reports_ambiguous: bool,
+    backlog: FrameRing,
 }
 
 impl<B: BulkTransport> JcanBus<B> {
@@ -66,6 +73,15 @@ impl<B: BulkTransport> JcanBus<B> {
         config: CanChannelConfig,
         termination: bool,
     ) -> Result<Self> {
+        Self::start_with_termination(command, events, config, Some(termination))
+    }
+
+    pub(crate) fn start_with_termination(
+        command: B,
+        events: B,
+        config: CanChannelConfig,
+        termination: Option<bool>,
+    ) -> Result<Self> {
         jcan::validate_config(&config)?;
         let mut bus = Self {
             command,
@@ -75,13 +91,16 @@ impl<B: BulkTransport> JcanBus<B> {
             running: false,
             state: CanState::Stopped,
             counters: (0, 0),
+            counters_reported: false,
+            load: None,
             in_flight: VecDeque::new(),
             drains_at: VecDeque::new(),
             last_sent: None,
             last_done: None,
             last_other_traffic: None,
             disturbed: false,
-            backlog: VecDeque::new(),
+            tx_reports_ambiguous: false,
+            backlog: FrameRing::new(BACKLOG_CAPACITY),
         };
         // Responses to a previous program would be taken for ours.
         drain(&bus.command)?;
@@ -94,7 +113,9 @@ impl<B: BulkTransport> JcanBus<B> {
             bus.set_param(jcan::PARAM_DATA_TIMING, &jcan::encode_bit_timing(data))?;
         }
         bus.set_param(jcan::PARAM_FD_STANDARD, &[0])?;
-        bus.set_param(jcan::PARAM_TERMINATION, &[u8::from(termination)])?;
+        if let Some(termination) = termination {
+            bus.set_param(jcan::PARAM_TERMINATION, &[u8::from(termination)])?;
+        }
         bus.set_param(jcan::PARAM_BUS_OFF_RECOVERY, &[0])?;
         bus.set_param(jcan::PARAM_RETRANSMIT, &[1])?;
         bus.restart()?;
@@ -126,14 +147,20 @@ impl<B: BulkTransport> JcanBus<B> {
         (self.state, self.counters.0, self.counters.1)
     }
 
-    fn request(&self, module: u8, command: u8, payload: &[u8]) -> Result<Vec<u8>> {
+    fn request(
+        &self,
+        module: u8,
+        command: u8,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
         let wire = jcan::encode_request(module, command, payload);
-        if self.command.bulk_out(&wire, COMMAND_TIMEOUT)? != wire.len() {
+        if self.command.bulk_out(&wire, timeout)? != wire.len() {
             return Err(XcanError::Protocol(
                 "JCAN took only part of a request; reconnect it".into(),
             ));
         }
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut buffer = [0; BUFFER_LEN];
         loop {
             let timeout = deadline.saturating_duration_since(Instant::now());
@@ -142,11 +169,26 @@ impl<B: BulkTransport> JcanBus<B> {
             if let Some(reply) = jcan::decode_response(&buffer[..length], module, command)? {
                 return Ok(reply.to_vec());
             }
+            if Instant::now() >= deadline {
+                return Err(XcanError::Timeout {
+                    operation: "waiting for a JCAN response".into(),
+                });
+            }
         }
     }
 
     fn execute(&self, module: u8, command: u8, payload: &[u8]) -> Result<()> {
-        match self.request(module, command, payload)?.as_slice() {
+        self.execute_with_timeout(module, command, payload, COMMAND_TIMEOUT)
+    }
+
+    fn execute_with_timeout(
+        &self,
+        module: u8,
+        command: u8,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<()> {
+        match self.request(module, command, payload, timeout)?.as_slice() {
             [1] => Ok(()),
             reply => Err(XcanError::Protocol(format!(
                 "JCAN rejected command {module}/{command}: {reply:02x?}"
@@ -156,7 +198,12 @@ impl<B: BulkTransport> JcanBus<B> {
 
     fn set_param(&self, name: &str, value: &[u8]) -> Result<()> {
         let mut payload = jcan::encode_param_name(name);
-        let current = self.request(jcan::MODULE_PARAM, jcan::PARAM_GET, &payload)?;
+        let current = self.request(
+            jcan::MODULE_PARAM,
+            jcan::PARAM_GET,
+            &payload,
+            COMMAND_TIMEOUT,
+        )?;
         if jcan::decode_param_value(&current)? == value {
             return Ok(());
         }
@@ -171,16 +218,6 @@ impl<B: BulkTransport> JcanBus<B> {
         Err(io::Error::new(io::ErrorKind::NotConnected, "JCAN bus is stopped").into())
     }
 
-    fn deliver(&mut self, frame: CanFrame) {
-        self.backlog.push_back(frame);
-        if self.backlog.len() > BACKLOG_CAPACITY {
-            self.backlog.pop_front();
-            if let Some(oldest) = self.backlog.front_mut() {
-                oldest.overflow = true;
-            }
-        }
-    }
-
     /// Process one transfer from the event endpoint. Returns whether there was one.
     fn pump(&mut self, timeout: Duration) -> Result<bool> {
         let mut buffer = [0; BUFFER_LEN];
@@ -189,8 +226,12 @@ impl<B: BulkTransport> JcanBus<B> {
             Err(XcanError::Timeout { .. }) => return Ok(false),
             Err(error) => return Err(error),
         };
+        let was_ambiguous = self.tx_reports_ambiguous;
         for event in self.decoder.feed(&buffer[..length]) {
             self.handle(event);
+        }
+        if !was_ambiguous && self.tx_reports_ambiguous {
+            return Err(XcanError::TxUndrained);
         }
         Ok(true)
     }
@@ -204,26 +245,42 @@ impl<B: BulkTransport> JcanBus<B> {
                 for drains_at in &mut self.drains_at {
                     *drains_at += busy;
                 }
-                self.deliver(frame);
+                self.backlog.push(frame);
             }
             Event::TxDone(count) => {
+                if self.tx_reports_ambiguous || self.last_sent.is_none() {
+                    return;
+                }
+                let count = usize::from(count);
+                if count > self.in_flight.len() {
+                    self.tx_reports_ambiguous = true;
+                    self.in_flight.clear();
+                    self.drains_at.clear();
+                    return;
+                }
                 self.last_done = Some(Instant::now());
                 self.disturbed = false;
-                let count = usize::from(count).min(self.in_flight.len());
-                for frame in self.in_flight.drain(..count).collect::<Vec<_>>() {
-                    self.deliver(CanFrame {
+                for frame in self.in_flight.drain(..count) {
+                    self.backlog.push(CanFrame {
                         direction: FrameDirection::TxEcho,
                         ..frame
                     });
                 }
+                if self.in_flight.is_empty() {
+                    self.drains_at.clear();
+                }
             }
-            Event::Counters { tx, rx } => self.counters = (tx, rx),
+            Event::Counters { tx, rx } => {
+                self.counters = (tx, rx);
+                self.counters_reported = true;
+            }
             Event::BusError(code) => {
                 // Code 0 says that a frame went through again.
                 if code != 0 {
                     self.disturbed = true;
                     if self.config.modes.berr_reporting {
-                        self.deliver(bus_error_frame(code, self.counters));
+                        let counters = self.counters_reported.then_some(self.counters);
+                        self.backlog.push(bus_error_frame(code, counters));
                     }
                 }
             }
@@ -236,33 +293,59 @@ impl<B: BulkTransport> JcanBus<B> {
                     _ if status & jcan::STATUS_WARNING != 0 => CanState::ErrorWarning,
                     _ => CanState::ErrorActive,
                 };
-                self.deliver(state_frame(self.state, self.counters));
+                let counters = self.counters_reported.then_some(self.counters);
+                self.backlog.push(state_frame(self.state, counters));
             }
-            Event::Stats { .. } => {}
+            Event::Stats { load, .. } => {
+                self.load = (load <= 10_000).then(|| (load, Instant::now()));
+            }
         }
     }
 
     /// Whether the device surely has room for another frame.
     fn has_room(&mut self) -> bool {
-        if self.in_flight.len() < TX_QUEUE_LEN {
-            return true;
-        }
-        // Beyond that, rely on the estimate only while the device keeps reporting progress.
         let now = Instant::now();
         while self.drains_at.front().is_some_and(|&at| at <= now) {
             self.drains_at.pop_front();
         }
-        let queue_limit = if self
+        if self
             .last_other_traffic
             .is_some_and(|last| now - last < OTHER_TRAFFIC_RECENT)
         {
-            1
-        } else {
-            TX_QUEUE_LEN
-        };
-        !self.disturbed
-            && self.last_done.is_some_and(|done| now - done < DONE_FRESH)
-            && self.drains_at.len() < queue_limit
+            return self.drains_at.is_empty()
+                && (self.in_flight.is_empty()
+                    || (!self.disturbed
+                        && self.last_done.is_some_and(|done| now - done < DONE_FRESH)));
+        }
+        // Beyond the physical queue, rely on the estimate only while reports show progress.
+        self.in_flight.len() < TX_QUEUE_LEN
+            || (!self.disturbed
+                && self.last_done.is_some_and(|done| now - done < DONE_FRESH)
+                && self.drains_at.len() < TX_QUEUE_LEN)
+    }
+
+    fn tx_payload(&self, frame: &CanFrame) -> Result<[u8; jcan::SEND_LEN]> {
+        self.require_running()?;
+        if self.tx_reports_ambiguous {
+            return Err(XcanError::TxUndrained);
+        }
+        if self.config.modes.listen_only {
+            return Err(XcanError::InvalidArgument(
+                "cannot send in listen-only mode".into(),
+            ));
+        }
+        jcan::encode_frame(frame, self.config.modes.fd)
+    }
+
+    fn submit_frame(&mut self, frame: &CanFrame, payload: &[u8], timeout: Duration) -> Result<()> {
+        let duration = Duration::from_nanos(jcan::max_frame_ns(frame, &self.config));
+        self.execute_with_timeout(jcan::MODULE_CAN, jcan::CAN_SEND, payload, timeout)?;
+        let now = Instant::now();
+        let start = self.drains_at.back().map_or(now, |&at| at.max(now));
+        self.drains_at.push_back(start + duration);
+        self.in_flight.push_back(frame.clone());
+        self.last_sent = Some(now);
+        Ok(())
     }
 
     /// Report accepted frames that can no longer be in the device's queue.
@@ -285,20 +368,16 @@ impl<B: BulkTransport> JcanBus<B> {
 impl<B: BulkTransport> CanBus for JcanBus<B> {
     /// Hand a frame to the device, waiting up to one second for room in its queue.
     fn send(&mut self, frame: &CanFrame) -> Result<()> {
-        self.require_running()?;
-        if self.config.modes.listen_only {
-            return Err(XcanError::InvalidArgument(
-                "cannot send in listen-only mode".into(),
-            ));
-        }
-        let payload = jcan::encode_frame(frame, self.config.modes.fd)?;
-        let duration = Duration::from_nanos(jcan::max_frame_ns(frame, &self.config));
-
+        let payload = self.tx_payload(frame)?;
         let deadline = Instant::now() + SEND_TIMEOUT;
         let mut wait = Duration::ZERO;
         loop {
             // The estimate needs every report that has arrived.
-            while self.pump(std::mem::take(&mut wait))? {}
+            while self.pump(std::mem::take(&mut wait))? {
+                if Instant::now() >= deadline {
+                    return Err(send_timeout());
+                }
+            }
             if self.state == CanState::BusOff {
                 return Err(io::Error::new(
                     io::ErrorKind::NetworkDown,
@@ -315,13 +394,31 @@ impl<B: BulkTransport> CanBus for JcanBus<B> {
             wait = SEND_POLL;
         }
 
-        self.execute(jcan::MODULE_CAN, jcan::CAN_SEND, &payload)?;
-        let now = Instant::now();
-        let start = self.drains_at.back().map_or(now, |&at| at.max(now));
-        self.drains_at.push_back(start + duration);
-        self.in_flight.push_back(frame.clone());
-        self.last_sent = Some(now);
-        Ok(())
+        self.submit_frame(frame, &payload, COMMAND_TIMEOUT)
+    }
+
+    fn try_send(&mut self, frame: &CanFrame) -> Result<bool> {
+        self.require_running()?;
+        let deadline = Instant::now() + TRY_SEND_DRAIN;
+        // Apply the same pacing estimate only after consuming all ready reports.
+        while self.pump(Duration::ZERO)? {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+        }
+        if self.state == CanState::BusOff {
+            return Err(XcanError::BusOff);
+        }
+        if !self.has_room() {
+            return Ok(false);
+        }
+        let payload = self.tx_payload(frame)?;
+        self.submit_frame(frame, &payload, TRY_SEND_COMMAND)?;
+        Ok(true)
+    }
+
+    fn counted_tx_echoes(&self) -> bool {
+        true
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<CanFrame>> {
@@ -335,6 +432,9 @@ impl<B: BulkTransport> CanBus for JcanBus<B> {
                 self.check_dropped()?;
                 return Ok(None);
             }
+            if start.elapsed() >= timeout {
+                return Ok(self.backlog.pop_front());
+            }
         }
     }
 
@@ -342,14 +442,38 @@ impl<B: BulkTransport> CanBus for JcanBus<B> {
         self.running = false;
         self.state = CanState::Stopped;
         self.counters = (0, 0);
+        self.counters_reported = false;
+        self.load = None;
         self.in_flight.clear();
         self.drains_at.clear();
         self.last_sent = None;
         self.last_done = None;
         self.last_other_traffic = None;
         self.disturbed = false;
+        self.tx_reports_ambiguous = false;
         self.backlog.clear();
         self.execute(jcan::MODULE_CAN, jcan::CAN_STOP, &[])
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        Self::restart(self)
+    }
+
+    fn status(&mut self) -> Result<BusStatus> {
+        Ok(BusStatus {
+            state: Some(self.state),
+            tx_errors: self.counters_reported.then_some(u32::from(self.counters.0)),
+            rx_errors: self.counters_reported.then_some(u32::from(self.counters.1)),
+            device_rx_drops: None,
+            load: self
+                .load
+                .filter(|(_, at)| at.elapsed() < Duration::from_secs(2))
+                .map(|(value, _)| BusLoad::DeviceReported(value)),
+        })
+    }
+
+    fn receive_drops(&self) -> u64 {
+        self.backlog.dropped()
     }
 }
 
@@ -375,11 +499,14 @@ fn drain(bulk: &impl BulkTransport) -> Result<()> {
 }
 
 /// Build an error frame as Linux `can/error.h` defines it, like X-CAN sends them.
-fn error_frame(id: u32, mut data: [u8; 8], counters: (u8, u8)) -> CanFrame {
+fn error_frame(mut id: u32, mut data: [u8; 8], counters: Option<(u8, u8)>) -> CanFrame {
     const ERROR_COUNTERS: u32 = 0x200;
-    (data[6], data[7]) = counters;
+    if let Some(known) = counters {
+        (data[6], data[7]) = known;
+        id |= ERROR_COUNTERS;
+    }
     CanFrame {
-        id: id | ERROR_COUNTERS,
+        id,
         extended: false,
         rtr: false,
         error: true,
@@ -393,9 +520,9 @@ fn error_frame(id: u32, mut data: [u8; 8], counters: (u8, u8)) -> CanFrame {
     }
 }
 
-fn state_frame(state: CanState, counters: (u8, u8)) -> CanFrame {
+fn state_frame(state: CanState, counters: Option<(u8, u8)>) -> CanFrame {
     const ERROR_CONTROLLER: u32 = 0x04;
-    let (tx, rx) = counters;
+    let (tx, rx) = counters.unwrap_or_default();
     let bits = |limit: u8, rx_bit: u8, tx_bit: u8| {
         (if rx >= limit { rx_bit } else { 0 }) | (if tx >= limit { tx_bit } else { 0 })
     };
@@ -408,7 +535,7 @@ fn state_frame(state: CanState, counters: (u8, u8)) -> CanFrame {
     error_frame(id, [0, detail, 0, 0, 0, 0, 0, 0], counters)
 }
 
-fn bus_error_frame(code: u8, counters: (u8, u8)) -> CanFrame {
+fn bus_error_frame(code: u8, counters: Option<(u8, u8)>) -> CanFrame {
     const ERROR_PROTOCOL: u32 = 0x08;
     const ERROR_ACK: u32 = 0x20;
     const ERROR_BUS: u32 = 0x80;

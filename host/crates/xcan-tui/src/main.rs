@@ -1,4 +1,7 @@
-//! Command-line maintenance and bench tests for X-CAN.
+//! Command-line CAN capture, transmission, maintenance, and bench tests for X-CAN.
+
+mod traffic;
+mod ui;
 
 use std::error::Error;
 use std::fs::File;
@@ -29,13 +32,16 @@ use xcan_core::{
 type CliResult<T = ()> = Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
-#[command(version, about = "X-CAN maintenance and CAN bus tests")]
+#[command(version, about = "X-CAN CAN bus analysis and maintenance")]
 struct Cli {
     /// Select X-CAN by USB chip UID (see info).
     #[arg(long, global = true)]
     serial_number: Option<String>,
+    /// Interactive UI language (auto uses the system locale).
+    #[arg(long, value_enum, default_value = "auto")]
+    lang: ui::i18n::LangArg,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -62,6 +68,16 @@ enum Command {
     Inject(InjectArgs),
     /// Exchange and verify random frames between X-CAN and JCAN on a test bus.
     CanTest(CanTestArgs),
+    /// List selectable CAN sources.
+    Sources,
+    /// Capture CAN frames to standard output or a file.
+    Dump(traffic::DumpArgs),
+    /// Send CAN frames and wait for transmit confirmation.
+    #[command(long_about = "Send CAN frames and wait for transmit confirmation.\n\n\
+        SocketCAN confirmation uses kernel echo and is weaker than direct USB confirmation. \
+        Physical interfaces require driver echo (IFF_ECHO). Virtual vcan and vxcan are supported. \
+        One-shot, controller loopback and listen-only modes are unsupported for SocketCAN sending.")]
+    Send(traffic::SendArgs),
 }
 
 #[derive(Subcommand)]
@@ -213,10 +229,13 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> CliResult {
-    let discovery = NusbDiscovery;
     let serial = cli.serial_number.as_deref();
+    let Some(command) = cli.command else {
+        return ui::run(cli.lang, serial);
+    };
+    let discovery = NusbDiscovery;
     let open = || maintenance::open_selected(&discovery, serial);
-    match cli.command {
+    match command {
         Command::Info => show_info(&discovery, serial)?,
         Command::Boot => {
             let boot = maintenance::switch_mode(&discovery, open()?, DeviceMode::Boot)?;
@@ -244,6 +263,9 @@ fn run(cli: Cli) -> CliResult {
         }
         Command::Inject(args) => inject(discovery, serial, &args)?,
         Command::CanTest(args) => can_test(discovery, serial, &args)?,
+        Command::Sources => traffic::sources()?,
+        Command::Dump(args) => traffic::dump(&args, serial)?,
+        Command::Send(args) => traffic::send(args, serial)?,
     }
     Ok(())
 }

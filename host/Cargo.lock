@@ -6005,11 +6005,14 @@ name = "xcan-core"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "libc",
+ "neli",
  "nusb",
  "rust_decimal",
  "sha2",
  "socketcan",
  "thiserror 2.0.27",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6029,6 +6032,8 @@ dependencies = [
  "crossterm",
  "ctrlc",
  "ratatui",
+ "sys-locale",
+ "unicode-width",
  "xcan-core",
 ]
 

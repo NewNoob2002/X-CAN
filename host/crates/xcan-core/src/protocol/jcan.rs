@@ -59,7 +59,7 @@ const MAGIC: u8 = 0x4a;
 const DIR_REQUEST: u8 = 0;
 const DIR_RESPONSE: u8 = 1;
 pub const HEADER_LEN: usize = 6;
-const SEND_LEN: usize = 73;
+pub(crate) const SEND_LEN: usize = 73;
 
 const RECORD_MARK: u8 = 0xff;
 const RECORD_FRAME: u8 = 0xaa;

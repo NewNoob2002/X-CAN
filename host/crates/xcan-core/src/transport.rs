@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use crate::error::Result;
-use crate::types::{CanFrame, DeviceDescriptor, DeviceMode};
+use crate::error::{Result, XcanError};
+use crate::types::{BusStatus, CanFrame, DeviceDescriptor, DeviceMode};
 
 /// USB vendor/product IDs and interface/endpoint addresses matching `usb_descriptors.h`.
 pub mod usb_ids {
@@ -78,4 +78,33 @@ pub trait CanBus: Send {
     fn send(&mut self, frame: &CanFrame) -> Result<()>;
     fn recv(&mut self, timeout: Duration) -> Result<Option<CanFrame>>;
     fn stop(&mut self) -> Result<()>;
+
+    /// Submit a frame without waiting for queue space. `Ok(false)` means nothing was submitted
+    /// and the caller can retry after servicing receive. The default preserves legacy buses.
+    fn try_send(&mut self, frame: &CanFrame) -> Result<bool> {
+        self.send(frame).map(|()| true)
+    }
+
+    /// Whether TX echoes are inferred from a count instead of identified by the device.
+    fn counted_tx_echoes(&self) -> bool {
+        false
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        Err(XcanError::Unsupported("CAN restart".into()))
+    }
+
+    fn status(&mut self) -> Result<BusStatus> {
+        Ok(BusStatus::default())
+    }
+
+    /// Cumulative number of frames lost to software receive queues.
+    fn receive_drops(&self) -> u64 {
+        0
+    }
+
+    /// Check whether this backend can distinguish transmission from mere submission.
+    fn require_tx_confirmation(&mut self) -> Result<()> {
+        Ok(())
+    }
 }

@@ -50,6 +50,25 @@ impl CanState {
     }
 }
 
+/// Controller telemetry. A missing value means the backend has no measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BusStatus {
+    pub state: Option<CanState>,
+    pub tx_errors: Option<u32>,
+    pub rx_errors: Option<u32>,
+    /// Device-reported receive losses since channel start, if available.
+    pub device_rx_drops: Option<u32>,
+    pub load: Option<BusLoad>,
+}
+
+/// Bus load in hundredths of a percent (10,000 means 100%).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusLoad {
+    DeviceReported(u16),
+    /// The device's theoretical frame bit count, excluding dynamic stuffing.
+    LowerBound(u16),
+}
+
 /// Capability bits from App `GET_INFO.capabilities`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AppCapabilities(pub u32);

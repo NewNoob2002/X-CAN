@@ -1,14 +1,15 @@
 //! User-space `gs_usb` CAN channel over any control and bulk transport.
 
-use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 
+use crate::capture::matches_tx_echo;
 use crate::error::{Result, XcanError};
-use crate::protocol::control::{DEFAULT_IN_TIMEOUT, DEFAULT_OUT_TIMEOUT};
+use crate::protocol::control::{ControlClient, DEFAULT_IN_TIMEOUT, DEFAULT_OUT_TIMEOUT};
 use crate::protocol::gs_usb::{self, GsChannelState};
+use crate::stream::FrameRing;
 use crate::transport::{BulkTransport, CanBus, ControlTransport, usb_ids};
-use crate::types::{CanChannelConfig, CanFrame, CanState, FrameDirection};
+use crate::types::{BusLoad, BusStatus, CanChannelConfig, CanFrame, CanState, FrameDirection};
 
 /// Frames handed to the device whose echo has not come back yet (Linux `gs_usb` uses 10 too).
 const MAX_IN_FLIGHT: usize = 10;
@@ -41,9 +42,12 @@ pub struct GsUsbBus<C: ControlTransport, B: BulkTransport> {
     config: CanChannelConfig,
     running: bool,
     bus_off: bool,
+    tx_stream_broken: bool,
     /// Sent frames indexed by `echo_id`.
     in_flight: [Option<CanFrame>; MAX_IN_FLIGHT],
-    backlog: VecDeque<CanFrame>,
+    backlog: FrameRing,
+    strict_echo: Option<Box<dyn ControlTransport>>,
+    empty_rejection_baseline: Option<u32>,
 }
 
 impl<C: ControlTransport, B: BulkTransport> GsUsbBus<C, B> {
@@ -56,8 +60,11 @@ impl<C: ControlTransport, B: BulkTransport> GsUsbBus<C, B> {
             config,
             running: false,
             bus_off: false,
+            tx_stream_broken: false,
             in_flight: Default::default(),
-            backlog: VecDeque::new(),
+            backlog: FrameRing::new(BACKLOG_CAPACITY),
+            strict_echo: None,
+            empty_rejection_baseline: None,
         };
         // wValue 1 matches the Linux driver.
         bus.control.control_out(
@@ -84,6 +91,21 @@ impl<C: ControlTransport, B: BulkTransport> GsUsbBus<C, B> {
         }
         bus.restart()?;
         Ok(bus)
+    }
+
+    pub(crate) fn verify_echoes(&mut self, app_control: Box<dyn ControlTransport>) {
+        self.strict_echo = Some(app_control);
+    }
+
+    fn rejected_frames(&self) -> Result<Option<u32>> {
+        self.strict_echo
+            .as_deref()
+            .map(|control| {
+                ControlClient::new(control)
+                    .get_status()
+                    .map(|status| status.usb_rx_rejected)
+            })
+            .transpose()
     }
 
     /// Start the channel again with the same configuration, for example after bus-off.
@@ -198,6 +220,19 @@ impl<C: ControlTransport, B: BulkTransport> GsUsbBus<C, B> {
             .ok()
             .and_then(|slot| self.in_flight.get_mut(slot))
             .and_then(Option::take);
+        if self.strict_echo.is_some()
+            && let Some(sent) = sent.as_ref()
+        {
+            let rejected = self.empty_rejection_baseline.take();
+            if !matches_tx_echo(sent, &frame)
+                || (rejected.is_some() && self.rejected_frames()? != rejected)
+            {
+                return Err(XcanError::TxRejected);
+            }
+        }
+        if self.strict_echo.is_some() {
+            return Ok(sent.map(|_| frame));
+        }
         Ok(sent.map(|sent| CanFrame {
             direction: FrameDirection::TxEcho,
             timestamp_us: frame.timestamp_us,
@@ -209,13 +244,7 @@ impl<C: ControlTransport, B: BulkTransport> GsUsbBus<C, B> {
     /// Move one received frame, if any, to the backlog.
     fn pump(&mut self) -> Result<()> {
         if let Some(frame) = self.receive_one(SEND_POLL)? {
-            self.backlog.push_back(frame);
-            if self.backlog.len() > BACKLOG_CAPACITY {
-                self.backlog.pop_front();
-                if let Some(oldest) = self.backlog.front_mut() {
-                    oldest.overflow = true;
-                }
-            }
+            self.backlog.push(frame);
         }
         Ok(())
     }
@@ -233,6 +262,20 @@ impl<C: ControlTransport, B: BulkTransport> GsUsbBus<C, B> {
             .into());
         }
         Ok(())
+    }
+
+    fn tx_wire(&self, frame: &CanFrame) -> Result<Vec<u8>> {
+        self.require_running()?;
+        if self.tx_stream_broken {
+            return Err(XcanError::TxUndrained);
+        }
+        if self.config.modes.listen_only {
+            return Err(XcanError::InvalidArgument(
+                "cannot send in listen-only mode".into(),
+            ));
+        }
+        // The firmware ignores a timestamp on frames from the host.
+        gs_usb::encode_tx_frame(frame, 0, 0, self.config.modes.fd, false)
     }
 
     fn write_frame(&mut self, wire: &[u8], deadline: Instant) -> Result<()> {
@@ -265,14 +308,7 @@ impl<C: ControlTransport, B: BulkTransport> GsUsbBus<C, B> {
 impl<C: ControlTransport, B: BulkTransport> CanBus for GsUsbBus<C, B> {
     /// Hand a frame to the device, waiting up to one second for space.
     fn send(&mut self, frame: &CanFrame) -> Result<()> {
-        self.require_running()?;
-        if self.config.modes.listen_only {
-            return Err(XcanError::InvalidArgument(
-                "cannot send in listen-only mode".into(),
-            ));
-        }
-        // The firmware ignores a timestamp on frames from the host, so none is sent.
-        let mut wire = gs_usb::encode_tx_frame(frame, 0, 0, self.config.modes.fd, false)?;
+        let mut wire = self.tx_wire(frame)?;
 
         let deadline = Instant::now() + SEND_TIMEOUT;
         let slot = loop {
@@ -287,12 +323,59 @@ impl<C: ControlTransport, B: BulkTransport> CanBus for GsUsbBus<C, B> {
         };
         wire[..4].copy_from_slice(&(slot as u32).to_le_bytes());
 
+        if frame.id == 0 && !frame.extended && !frame.rtr && !frame.fd && frame.data.is_empty() {
+            // A rejected packet and a successful empty standard ID 0 have the same wire echo.
+            self.empty_rejection_baseline = self.rejected_frames()?;
+        }
         self.in_flight[slot] = Some(frame.clone());
         let result = self.write_frame(&wire, deadline);
         if result.is_err() {
             self.in_flight[slot] = None;
         }
         result
+    }
+
+    fn try_send(&mut self, frame: &CanFrame) -> Result<bool> {
+        if self.bus_off {
+            return Err(XcanError::BusOff);
+        }
+        let Some(slot) = self.in_flight.iter().position(Option::is_none) else {
+            return Ok(false);
+        };
+        // Isolate the only packet whose rejection cannot be detected from its echo.
+        let check_rejection = self.strict_echo.is_some()
+            && frame.id == 0
+            && !frame.extended
+            && !frame.rtr
+            && !frame.fd
+            && frame.data.is_empty();
+        if self.empty_rejection_baseline.is_some()
+            || (check_rejection && self.in_flight.iter().any(Option::is_some))
+        {
+            return Ok(false);
+        }
+        let mut wire = self.tx_wire(frame)?;
+        wire[..4].copy_from_slice(&(slot as u32).to_le_bytes());
+        let baseline = if check_rejection {
+            self.rejected_frames()?
+        } else {
+            None
+        };
+        match self.bulk.bulk_out(&wire, SEND_SLICE) {
+            Ok(0) | Err(XcanError::Timeout { .. }) => Ok(false),
+            Ok(written) if written == wire.len() => {
+                self.in_flight[slot] = Some(frame.clone());
+                self.empty_rejection_baseline = baseline;
+                Ok(true)
+            }
+            Ok(_) => {
+                self.tx_stream_broken = true;
+                Err(XcanError::Protocol(
+                    "the device took only part of a CAN frame; restart the channel".into(),
+                ))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<CanFrame>> {
@@ -312,9 +395,50 @@ impl<C: ControlTransport, B: BulkTransport> CanBus for GsUsbBus<C, B> {
     fn stop(&mut self) -> Result<()> {
         self.running = false;
         self.bus_off = false;
+        self.tx_stream_broken = false;
         self.in_flight = Default::default();
+        self.empty_rejection_baseline = None;
         self.backlog.clear();
         self.write(gs_usb::BREQ_MODE, &gs_usb::encode_mode(false, 0))
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        Self::restart(self)
+    }
+
+    fn status(&mut self) -> Result<BusStatus> {
+        if let Some(control) = self.strict_echo.as_deref() {
+            let diag = ControlClient::new(control).get_can_diag()?;
+            self.bus_off = diag.can_state == CanState::BusOff;
+            return Ok(BusStatus {
+                state: Some(diag.can_state),
+                tx_errors: Some(diag.tx_errors),
+                rx_errors: Some(diag.rx_errors),
+                device_rx_drops: Some(diag.rx_dropped),
+                load: (diag.bus_load_permille <= 1_000)
+                    .then(|| BusLoad::LowerBound(diag.bus_load_permille * 10)),
+            });
+        }
+        let state = self.state()?;
+        Ok(BusStatus {
+            state: Some(state.state),
+            tx_errors: Some(state.txerr),
+            rx_errors: Some(state.rxerr),
+            ..BusStatus::default()
+        })
+    }
+
+    fn receive_drops(&self) -> u64 {
+        self.backlog.dropped()
+    }
+
+    fn require_tx_confirmation(&mut self) -> Result<()> {
+        if self.strict_echo.is_some() && !self.config.modes.one_shot && !self.config.modes.loopback
+        {
+            Ok(())
+        } else {
+            Err(XcanError::TxConfirmationUnavailable)
+        }
     }
 }
 

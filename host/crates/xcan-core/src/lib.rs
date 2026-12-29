@@ -2,9 +2,11 @@
 
 pub mod backend;
 pub mod can_test;
+pub mod capture;
 pub mod error;
 pub mod maintenance;
 pub mod protocol;
+pub mod session;
 pub mod stream;
 pub mod transport;
 pub mod types;
