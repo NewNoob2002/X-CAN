@@ -90,7 +90,7 @@ xcan-tui can-test --count 1000 --nominal-bitrate 500000 --data-bitrate 2000000 \
 
 ### 交互式终端界面
 
-不带子命令运行 `xcan-tui` 即可启动交互式终端界面（需在终端中运行，支持 Linux 和 Windows）：
+不带子命令运行 `xcan-tui` 即可启动交互式终端界面（需在终端中运行，支持 Linux 和 Windows）。双平台测试结果与覆盖范围见 [M6b 实机验收记录](docs/validation/m6b-record.md)。
 
 ```sh
 xcan-tui                  # 自动跟随系统语言（Linux 按 LC_ALL > LC_MESSAGES > LANG；Windows 跟随系统界面语言）
