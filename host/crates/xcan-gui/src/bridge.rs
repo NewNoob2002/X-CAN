@@ -11,8 +11,8 @@ use xcan_core::session::{
 use xcan_core::{Result as CoreResult, XcanError};
 
 use crate::model::{
-    DisplayView, GuiState, InputError, LiveState, RecordingStatus, RestartStatus, ScanStatus,
-    SessionState, Source,
+    ActiveView, DisplayView, GuiState, InputError, LiveState, RecordingStatus, RestartStatus,
+    ScanStatus, SessionState, Source,
 };
 use crate::tx::{JobSlot, JobStatus, PeriodicDraft, SingleTxStatus};
 
@@ -89,7 +89,13 @@ impl SessionBridge {
         let source = config.source.clone().ok_or(InputError::NoSource)?;
         let usb = config.usb;
         self.session = Some(Session::open(config)?);
-        state.live = Some(LiveState::opening(source, usb));
+        let mut live = LiveState::opening(source, usb);
+        live.display.view = if state.active_view == ActiveView::PerId {
+            DisplayView::PerId
+        } else {
+            DisplayView::Live
+        };
+        state.live = Some(live);
         state.shutdown_timed_out = false;
         Ok(())
     }

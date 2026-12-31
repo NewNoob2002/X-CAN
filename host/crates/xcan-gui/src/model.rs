@@ -102,6 +102,29 @@ pub struct SetupState {
 }
 
 impl SetupState {
+    /// Select a discovered source and normalize adapter-specific fields so switching
+    /// from JCAN (e.g. 5M data bitrate / termination) to X-CAN stays valid.
+    pub fn select_source(&mut self, source: Source) {
+        if !matches!(source, Source::Jcan(_)) {
+            self.usb.jcan_termination = None;
+            if matches!(source, Source::Xcan(_))
+                && !XCAN_DATA_BITRATE_PRESETS.contains(&self.usb.data_bitrate)
+            {
+                self.usb.data_bitrate = None;
+                self.usb.data_sample_point = None;
+            }
+        }
+        self.selected = Some(source);
+    }
+
+    /// Set the CAN FD data bitrate, clearing the data sample point when CAN FD is disabled.
+    pub fn set_data_bitrate(&mut self, bitrate: Option<u32>) {
+        self.usb.data_bitrate = bitrate;
+        if bitrate.is_none() {
+            self.usb.data_sample_point = None;
+        }
+    }
+
     pub fn set_sources(&mut self, mut sources: Vec<Source>) {
         sources.sort_unstable();
         sources.dedup();
@@ -231,6 +254,15 @@ pub(crate) fn parse_hex(value: &str) -> Option<u32> {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ActiveView {
+    #[default]
+    Setup,
+    Live,
+    PerId,
+    Transmit,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DisplayView {
     #[default]
     Live,
@@ -252,6 +284,7 @@ type IdKey = (u32, bool);
 #[derive(Debug)]
 struct DisplaySnapshot {
     frames: FrameRing<CapturedFrame>,
+    start_seq: u64,
     ids: Vec<IdRow>,
 }
 
@@ -261,9 +294,11 @@ pub struct DisplayState {
     pub follow_tail: bool,
     pub filter: DisplayFilter,
     frames: FrameRing<CapturedFrame>,
+    total_pushed: u64,
     ids: Vec<IdRow>,
     id_baselines: HashMap<IdKey, u64>,
     paused: Option<DisplaySnapshot>,
+    revision: u64,
 }
 
 impl Default for DisplayState {
@@ -273,27 +308,108 @@ impl Default for DisplayState {
             follow_tail: true,
             filter: DisplayFilter::default(),
             frames: FrameRing::new(LIVE_FRAME_CAPACITY),
+            total_pushed: 0,
             ids: Vec::new(),
             id_baselines: HashMap::new(),
             paused: None,
+            revision: 0,
         }
     }
 }
 
 impl DisplayState {
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn is_filter_active(&self) -> bool {
+        self.filter != DisplayFilter::default()
+    }
+
+    pub fn set_filter(&mut self, filter: DisplayFilter) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused.is_some()
     }
 
     pub fn set_paused(&mut self, paused: bool) {
         if paused && self.paused.is_none() {
+            let start_seq = self
+                .total_pushed
+                .saturating_sub(self.frames.len() as u64)
+                .saturating_add(1);
             self.paused = Some(DisplaySnapshot {
                 frames: self.frames.clone(),
+                start_seq,
                 ids: self.ids.clone(),
             });
-        } else if !paused {
+            self.revision = self.revision.wrapping_add(1);
+        } else if !paused && self.paused.is_some() {
             self.paused = None;
+            self.revision = self.revision.wrapping_add(1);
         }
+    }
+
+    pub fn live_start_seq(&self) -> u64 {
+        if let Some(paused) = &self.paused {
+            paused.start_seq
+        } else {
+            self.total_pushed
+                .saturating_sub(self.frames.len() as u64)
+                .saturating_add(1)
+        }
+    }
+
+    pub fn live_ring_len(&self) -> usize {
+        self.paused
+            .as_ref()
+            .map_or(&self.frames, |paused| &paused.frames)
+            .len()
+    }
+
+    /// O(1) indexed lookup into the active (live or paused) frame ring with 1-based sequence `#`.
+    pub fn live_frame_at(&self, ring_index: usize) -> Option<(u64, &CapturedFrame)> {
+        let ring = self
+            .paused
+            .as_ref()
+            .map_or(&self.frames, |paused| &paused.frames);
+        let frame = ring.iter().nth(ring_index)?;
+        Some((
+            self.live_start_seq().saturating_add(ring_index as u64),
+            frame,
+        ))
+    }
+
+    /// Collect ring indices of frames matching the current display filter for virtualized rendering.
+    pub fn visible_live_indices(&self) -> Vec<usize> {
+        let ring = self
+            .paused
+            .as_ref()
+            .map_or(&self.frames, |paused| &paused.frames);
+        ring.iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| self.filter.matches(&entry.frame).then_some(idx))
+            .collect()
+    }
+
+    pub fn per_id_at(&self, index: usize) -> Option<&IdRow> {
+        self.paused
+            .as_ref()
+            .map_or(&self.ids, |paused| &paused.ids)
+            .get(index)
+    }
+
+    /// Collect sorted Per-ID row indices matching the current display filter.
+    pub fn visible_per_id_indices(&self) -> Vec<usize> {
+        self.visible_ids()
+            .enumerate()
+            .filter_map(|(idx, row)| self.filter.matches(&row.last_frame).then_some(idx))
+            .collect()
     }
 
     pub fn visible_frames(&self) -> impl DoubleEndedIterator<Item = &CapturedFrame> {
@@ -338,6 +454,7 @@ impl DisplayState {
                 }
             }
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn replace_ids(&mut self, ids: HashMap<IdKey, IdStats>) {
@@ -357,6 +474,7 @@ impl DisplayState {
                 })
             }));
         self.ids.sort_unstable_by_key(|row| (row.id, row.extended));
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
@@ -490,12 +608,49 @@ impl LiveState {
         matches!(self.source, Source::SocketCan(_))
     }
 
+    pub const fn is_listen_only(&self) -> bool {
+        !self.uses_socketcan() && self.usb.listen_only
+    }
+
+    pub fn can_transmit(&self) -> bool {
+        self.state == SessionState::Running
+            && !self.closing
+            && !matches!(self.restart, RestartStatus::Pending)
+            && !self.is_listen_only()
+    }
+
+    pub const fn can_restart(&self) -> bool {
+        matches!(self.state, SessionState::BusOff | SessionState::Stopped)
+            && !self.closing
+            && !matches!(self.restart, RestartStatus::Pending)
+    }
+
+    pub const fn total_errors(&self) -> u64 {
+        self.totals
+            .error_frames
+            .saturating_add(self.totals.io_errors)
+            .saturating_add(self.totals.tx_failures)
+    }
+
+    pub const fn total_drops(&self) -> u64 {
+        self.totals
+            .device_overflows
+            .saturating_add(self.totals.backend_drops)
+            .saturating_add(self.totals.frame_drops)
+            .saturating_add(self.totals.recording_drops)
+            .saturating_add(self.totals.event_drops)
+    }
+
+    pub fn has_active_periodic_jobs(&self) -> bool {
+        self.tx.jobs().iter().any(|job| job.status.is_active())
+    }
+
     pub fn socketcan_tx_notice(&self, lang: Lang) -> Option<&'static str> {
         self.uses_socketcan()
             .then_some(lang.text().socketcan_tx_notice)
     }
 
-    pub(crate) fn check_transmit(&self, frame: &CanFrame) -> Result<(), InputError> {
+    pub fn check_transmit(&self, frame: &CanFrame) -> Result<(), InputError> {
         if self.state != SessionState::Running
             || self.closing
             || matches!(self.restart, RestartStatus::Pending)
@@ -532,8 +687,13 @@ impl LiveState {
         if let Some(ids) = batch.ids {
             self.display.replace_ids(ids);
         }
+        let pushed_any = !batch.frames.is_empty();
         for frame in batch.frames {
             self.display.frames.push(frame);
+            self.display.total_pushed = self.display.total_pushed.saturating_add(1);
+        }
+        if pushed_any {
+            self.display.revision = self.display.revision.wrapping_add(1);
         }
         changed
     }
@@ -543,6 +703,7 @@ impl LiveState {
 pub struct GuiState {
     pub lang: Lang,
     pub theme: ThemeMode,
+    pub active_view: ActiveView,
     pub setup: SetupState,
     pub live: Option<LiveState>,
     pub last_error: Option<InputError>,
@@ -554,6 +715,7 @@ impl GuiState {
         Self {
             lang,
             theme: ThemeMode::default(),
+            active_view: ActiveView::default(),
             setup: SetupState {
                 serial_hint,
                 ..SetupState::default()
@@ -561,6 +723,19 @@ impl GuiState {
             live: None,
             last_error: None,
             shutdown_timed_out: false,
+        }
+    }
+
+    /// Switch active destination while syncing `DisplayView` so Per-ID snapshots
+    /// are requested from `xcan-core` only while the Per-ID view is active.
+    pub fn set_active_view(&mut self, view: ActiveView) {
+        self.active_view = view;
+        if let Some(live) = &mut self.live {
+            live.display.view = if view == ActiveView::PerId {
+                DisplayView::PerId
+            } else {
+                DisplayView::Live
+            };
         }
     }
 }

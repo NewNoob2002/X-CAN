@@ -388,3 +388,401 @@ fn locale_precedence_and_preferences_preserve_live_state() {
             .contains("kernel driver")
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn md3_theme_tokens_meet_wcag_aa_contrast_in_light_and_dark_modes() {
+    use crate::theme::{Md3Palette, apply_palette_to_theme_color, contrast_ratio};
+    use gpui_component::ThemeColor;
+
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let p = Md3Palette::for_mode(mode);
+
+        // Normal text foreground/background pairs must meet WCAG AA >= 4.5:1
+        let text_pairs = [
+            ("on_surface / surface", p.on_surface, p.surface),
+            (
+                "on_surface / surface_container_low",
+                p.on_surface,
+                p.surface_container_low,
+            ),
+            (
+                "on_surface / surface_container_default",
+                p.on_surface,
+                p.surface_container_default,
+            ),
+            (
+                "on_surface / surface_container_high",
+                p.on_surface,
+                p.surface_container_high,
+            ),
+            (
+                "on_surface_variant / surface",
+                p.on_surface_variant,
+                p.surface,
+            ),
+            (
+                "on_surface_variant / surface_container_low",
+                p.on_surface_variant,
+                p.surface_container_low,
+            ),
+            (
+                "on_surface_variant / surface_container_default",
+                p.on_surface_variant,
+                p.surface_container_default,
+            ),
+            ("on_primary / primary", p.on_primary, p.primary),
+            (
+                "on_primary_container / primary_container",
+                p.on_primary_container,
+                p.primary_container,
+            ),
+            ("on_secondary / secondary", p.on_secondary, p.secondary),
+            (
+                "on_secondary_container / secondary_container",
+                p.on_secondary_container,
+                p.secondary_container,
+            ),
+            ("on_tertiary / tertiary", p.on_tertiary, p.tertiary),
+            (
+                "on_tertiary_container / tertiary_container",
+                p.on_tertiary_container,
+                p.tertiary_container,
+            ),
+            ("on_error / error", p.on_error, p.error),
+            (
+                "on_error_container / error_container",
+                p.on_error_container,
+                p.error_container,
+            ),
+            (
+                "on_rx_container / rx_container",
+                p.on_rx_container,
+                p.rx_container,
+            ),
+            (
+                "on_tx_container / tx_container",
+                p.on_tx_container,
+                p.tx_container,
+            ),
+            (
+                "on_fd_container / fd_container",
+                p.on_fd_container,
+                p.fd_container,
+            ),
+            (
+                "on_brs_container / brs_container",
+                p.on_brs_container,
+                p.brs_container,
+            ),
+            (
+                "on_changed_byte_container / changed_byte_container",
+                p.on_changed_byte_container,
+                p.changed_byte_container,
+            ),
+            (
+                "on_warning_container / warning_container",
+                p.on_warning_container,
+                p.warning_container,
+            ),
+            (
+                "on_success_container / success_container",
+                p.on_success_container,
+                p.success_container,
+            ),
+            ("on_recording / recording", p.on_recording, p.recording),
+            (
+                "on_recording_container / recording_container",
+                p.on_recording_container,
+                p.recording_container,
+            ),
+        ];
+
+        for (label, fg, bg) in text_pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{mode:?} pair `{label}` contrast {ratio:.2}:1 is below WCAG AA 4.5:1"
+            );
+        }
+
+        // Non-text UI emphasis borders must meet WCAG >= 3.0:1 against their surface
+        let graphic_pairs = [
+            ("outline / surface", p.outline, p.surface),
+            (
+                "changed_byte_border / changed_byte_container",
+                p.changed_byte_border,
+                p.changed_byte_container,
+            ),
+            (
+                "warning_border / warning_container",
+                p.warning_border,
+                p.warning_container,
+            ),
+        ];
+        for (label, fg, bg) in graphic_pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 3.0,
+                "{mode:?} graphic pair `{label}` contrast {ratio:.2}:1 is below 3.0:1"
+            );
+        }
+
+        // Verify ThemeColor synchronization maps all key MD3 roles cleanly
+        let mut colors = ThemeColor::default();
+        apply_palette_to_theme_color(&p, &mut colors);
+        assert_eq!(colors.background, p.surface);
+        assert_eq!(colors.foreground, p.on_surface);
+        assert_eq!(colors.primary, p.primary);
+        assert_eq!(colors.primary_foreground, p.on_primary);
+        assert_eq!(colors.secondary, p.secondary_container);
+        assert_eq!(colors.secondary_foreground, p.on_secondary_container);
+        assert_eq!(colors.danger, p.error);
+        assert_eq!(colors.danger_foreground, p.on_error);
+        assert_eq!(colors.sidebar, p.surface_container_low);
+        assert_eq!(colors.border, p.outline_variant);
+    }
+}
+
+#[test]
+fn formatting_helpers_cover_bitrates_frames_periods_and_payload_normalization() {
+    use crate::format::{
+        format_ascii_preview, format_bitrate, format_bus_load, format_can_id,
+        format_channel_timing, format_dlc, format_hex_bytes, format_period, format_timestamp,
+        normalize_payload_input, sync_recording_extension,
+    };
+    use xcan_core::BusLoad;
+
+    assert_eq!(format_bitrate(20_000), "20k");
+    assert_eq!(format_bitrate(500_000), "500k");
+    assert_eq!(format_bitrate(2_000_000), "2M");
+    assert_eq!(format_bitrate(33_333), "33333 bps");
+
+    assert_eq!(format_can_id(0x1A, false), "0x01A");
+    assert_eq!(format_can_id(0x1234, true), "0x00001234");
+
+    assert_eq!(format_hex_bytes(&[]), "—");
+    assert_eq!(format_hex_bytes(&[0x01, 0xAB, 0xFF]), "01 AB FF");
+
+    assert_eq!(format_ascii_preview(b"Hi\x00!", false), "Hi.!");
+    assert_eq!(format_ascii_preview(&[0; 4], true), "RTR(4)");
+
+    assert_eq!(format_period(None), "—");
+    assert_eq!(format_period(Some(Duration::from_micros(450))), "450 µs");
+    assert_eq!(
+        format_period(Some(Duration::from_micros(12_340))),
+        "12.34 ms"
+    );
+    assert_eq!(format_period(Some(Duration::from_millis(250))), "250.0 ms");
+
+    assert_eq!(format_bus_load(None), None);
+    assert_eq!(
+        format_bus_load(Some(BusLoad::DeviceReported(4250))),
+        Some("42.50%".to_owned())
+    );
+    assert_eq!(
+        format_bus_load(Some(BusLoad::LowerBound(85))),
+        Some("≥0.85%".to_owned())
+    );
+
+    let mut f = frame("123##10102030405060708090A0B0C");
+    f.timestamp_us = Some(1_234_567);
+    assert_eq!(format_dlc(&f), "9");
+    let captured = CapturedFrame {
+        frame: f,
+        host_time: UNIX_EPOCH,
+    };
+    assert_eq!(format_timestamp(&captured), "   1.234567s");
+
+    let timing = format_channel_timing(
+        &Source::Xcan("SN01".into()),
+        &UsbChannel {
+            nominal_bitrate: 500_000,
+            data_bitrate: Some(2_000_000),
+            sample_point: 875,
+            data_sample_point: Some(750),
+            ..UsbChannel::default()
+        },
+        Lang::En.text(),
+    );
+    assert_eq!(timing, "500k (87.5%) / 2M FD (75.0%)");
+
+    assert_eq!(normalize_payload_input("01 02 aa"), "01.02.aa");
+    assert_eq!(normalize_payload_input("01.02.AA"), "01.02.AA");
+    assert_eq!(normalize_payload_input("1 2"), "1 2");
+
+    assert_eq!(
+        sync_recording_extension("capture.csv", CaptureFormat::Jsonl),
+        "capture.jsonl"
+    );
+    assert_eq!(
+        sync_recording_extension("trace.jsonl", CaptureFormat::Candump),
+        "trace.log"
+    );
+    assert_eq!(
+        sync_recording_extension("custom.dat", CaptureFormat::Csv),
+        "custom.dat"
+    );
+}
+
+#[test]
+fn ui_forms_navigation_indexed_display_and_setup_normalization_work_end_to_end() {
+    use crate::model::ActiveView;
+    use crate::ui::state::UiFormState;
+
+    // 1. Setup source switching normalizes JCAN-only 5M data bitrate and termination for X-CAN
+    let mut setup = SetupState::default();
+    let jcan = Source::Jcan("JC01".into());
+    let xcan = Source::Xcan("XC01".into());
+    setup.set_sources(vec![jcan.clone(), xcan.clone()]);
+    setup.select_source(jcan);
+    setup.set_data_bitrate(Some(5_000_000));
+    setup.usb.data_sample_point = Some(750);
+    setup.usb.jcan_termination = Some(true);
+    assert!(setup.session_config().is_ok());
+
+    setup.select_source(xcan);
+    assert_eq!(setup.usb.data_bitrate, None);
+    assert_eq!(setup.usb.data_sample_point, None);
+    assert_eq!(setup.usb.jcan_termination, None);
+    assert!(setup.session_config().is_ok());
+
+    // 2. ActiveView syncs DisplayView so Per-ID snapshots only run when Per-ID is active
+    let mut state = GuiState::new(Lang::En, None);
+    let mut live = LiveState::opening(Source::Xcan("XC01".into()), UsbChannel::default());
+    live.apply_batch(batch(
+        SessionState::Running,
+        [frame("100#01"), frame("200#02"), frame("101#03")],
+    ));
+    state.live = Some(live);
+    state.set_active_view(ActiveView::PerId);
+    assert_eq!(
+        state.live.as_ref().unwrap().display.view,
+        DisplayView::PerId
+    );
+    state.set_active_view(ActiveView::Live);
+    assert_eq!(state.live.as_ref().unwrap().display.view, DisplayView::Live);
+
+    // 3. Indexed live frame lookup preserves 1-based monotonic sequence across filtering and pause
+    let live = state.live.as_mut().unwrap();
+    let mut forms = UiFormState::default();
+    forms.filter.id = "100".into();
+    forms.filter.mask = "7FE".into();
+    forms.apply_filter(live).unwrap();
+    let indices = live.display.visible_live_indices();
+    assert_eq!(indices, vec![0, 2]);
+    assert_eq!(live.display.live_frame_at(0).unwrap().0, 1);
+    assert_eq!(live.display.live_frame_at(2).unwrap().0, 3);
+    assert_eq!(live.display.live_frame_at(2).unwrap().1.frame.id, 0x101);
+
+    forms.reset_filter(live);
+    assert_eq!(live.display.visible_live_indices(), vec![0, 1, 2]);
+
+    // 4. Single-shot and periodic forms validate, edit, and respect Listen-Only / Bus-Off guards
+    forms.single_tx.id = "123".into();
+    forms.single_tx.payload = "DE AD BE EF".into();
+    assert!(forms.single_tx.validate(Some(live)).is_ok());
+
+    live.usb.listen_only = true;
+    assert!(live.is_listen_only());
+    assert!(!live.can_transmit());
+    assert!(matches!(
+        forms.single_tx.validate(Some(live)),
+        Err(InputError::ListenOnly)
+    ));
+    live.usb.listen_only = false;
+
+    forms.periodic.id = "300".into();
+    forms.periodic.payload = "11 22".into();
+    forms.periodic.period_ms = "50".into();
+    forms.periodic.count = "10".into();
+    let periodic_draft = forms.periodic.build().unwrap();
+    let slot = live.tx.add_job(periodic_draft.clone()).unwrap();
+    forms.periodic.load_from(slot, &periodic_draft);
+    assert_eq!(forms.periodic.editing, Some(slot));
+    assert_eq!(forms.periodic.payload, "11 22");
+    forms.periodic.cancel_edit();
+    assert_eq!(forms.periodic.editing, None);
+
+    // 5. Recording format switch syncs extension and cancels pending overwrite
+    forms.set_recording_format(live, CaptureFormat::Candump);
+    assert_eq!(live.recording.format, CaptureFormat::Candump);
+    assert_eq!(live.recording.path.to_str().unwrap(), "capture.log");
+
+    // 6. Bus-Off restart eligibility check
+    live.state = SessionState::Running;
+    assert!(!live.can_restart());
+    live.state = SessionState::BusOff;
+    assert!(live.can_restart());
+    live.state = SessionState::Stopped;
+    assert!(live.can_restart());
+}
+
+#[test]
+fn per_id_filtered_indices_and_totals_aggregates_track_errors_and_drops() {
+    use xcan_core::stream::StreamStats;
+
+    let mut live = LiveState::opening(Source::Xcan("XC02".into()), UsbChannel::default());
+    let mut stats = StreamStats::new();
+    let f1 = frame("100#00112233");
+    let f2 = frame("100#00FF2233");
+    let f3 = frame("00000200#AA");
+    stats.record(&f1);
+    stats.record(&f2);
+    stats.record(&f3);
+
+    let mut b = batch(SessionState::Running, [f1, f2, f3]);
+    b.ids = Some(stats.entries().clone());
+    b.totals.error_frames = 2;
+    b.totals.io_errors = 1;
+    b.totals.tx_failures = 3;
+    b.totals.device_overflows = 1;
+    b.totals.backend_drops = 2;
+    b.totals.frame_drops = 3;
+    b.totals.recording_drops = 4;
+    b.totals.event_drops = 5;
+    live.apply_batch(b);
+
+    assert_eq!(live.total_errors(), 6);
+    assert_eq!(live.total_drops(), 15);
+    assert_eq!(live.display.visible_per_id_indices(), vec![0, 1]);
+    let row0 = live.display.per_id_at(0).unwrap();
+    assert_eq!(row0.id, 0x100);
+    assert_eq!(row0.changed_bytes, 1 << 1);
+
+    // Filter to Extended only — leaves only 0x00000200
+    live.display
+        .set_filter(DisplayFilter::parse("", "", FilterIdType::Extended).unwrap());
+    assert!(live.display.is_filter_active());
+    let filtered = live.display.visible_per_id_indices();
+    assert_eq!(filtered, vec![1]);
+    assert_eq!(live.display.per_id_at(filtered[0]).unwrap().id, 0x200);
+}
+
+#[test]
+fn periodic_summary_and_en_zh_catalogs_render_non_empty_labels() {
+    use crate::format::format_periodic_summary;
+
+    let draft = PeriodicDraft {
+        frame: TxDraft {
+            id: "123".into(),
+            extended: false,
+            kind: FrameKind::FdBrs,
+            dlc: None,
+            payload: "AA.BB".into(),
+        },
+        period_ms: 25,
+        count: Some(50),
+    };
+    let en = format_periodic_summary(&draft, Lang::En.text());
+    let zh = format_periodic_summary(&draft, Lang::Zh.text());
+    assert!(en.contains("0x123"));
+    assert!(en.contains("25 ms"));
+    assert!(en.contains("×50"));
+    assert!(zh.contains("0x123"));
+    assert!(zh.contains("25 ms"));
+    assert_ne!(Lang::En.text().bus_off_guidance, "");
+    assert_ne!(Lang::Zh.text().bus_off_guidance, "");
+    assert_ne!(Lang::En.text().changed_byte_legend, "");
+    assert_ne!(Lang::Zh.text().changed_byte_legend, "");
+}
