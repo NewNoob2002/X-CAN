@@ -146,9 +146,8 @@ impl UiFormState {
         live.display.set_filter(DisplayFilter::default());
     }
 
-    pub fn set_recording_format(&mut self, live: &mut LiveState, format: CaptureFormat) {
-        let current = live.recording.path.to_string_lossy().into_owned();
-        let next = sync_recording_extension(&current, format);
+    pub(crate) fn set_recording_format(live: &mut LiveState, current: &str, format: CaptureFormat) {
+        let next = sync_recording_extension(current, format);
         live.recording.format = format;
         live.recording.path = next.into();
         live.recording.cancel_overwrite();

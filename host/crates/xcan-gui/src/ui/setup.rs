@@ -316,7 +316,13 @@ impl Desktop {
                         .small()
                         .text_color(palette.outline),
                 )
-                .child(div().text_sm().child(text.select_adapter_hint));
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .child(text.select_adapter_hint),
+                );
         };
 
         let timing_summary = format_channel_timing(&selected, &self.state.setup.usb, text);
@@ -522,6 +528,8 @@ impl Desktop {
                         .gap_4()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.0))
@@ -555,13 +563,15 @@ impl Desktop {
                                 ),
                         )
                         .child(
-                            Switch::new("setup-listen-only")
-                                .checked(usb.listen_only)
-                                .disabled(locked)
-                                .on_change(cx.listener(|desktop, checked: &bool, _, cx| {
-                                    desktop.state.setup.usb.listen_only = *checked;
-                                    cx.notify();
-                                })),
+                            div().flex_shrink_0().child(
+                                Switch::new("setup-listen-only")
+                                    .checked(usb.listen_only)
+                                    .disabled(locked)
+                                    .on_change(cx.listener(|desktop, checked: &bool, _, cx| {
+                                        desktop.state.setup.usb.listen_only = *checked;
+                                        cx.notify();
+                                    })),
+                            ),
                         ),
                 );
 

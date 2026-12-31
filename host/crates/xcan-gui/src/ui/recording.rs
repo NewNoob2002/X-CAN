@@ -418,10 +418,14 @@ impl Desktop {
                                         .when(!locked, |el| {
                                             el.on_click(cx.listener(
                                                 move |desktop, _, window, cx| {
+                                                    let current = desktop
+                                                        .recording_path_input
+                                                        .read(cx)
+                                                        .value();
                                                     if let Some(live) = &mut desktop.state.live {
-                                                        desktop
-                                                            .forms
-                                                            .set_recording_format(live, fmt);
+                                                        super::state::UiFormState::set_recording_format(
+                                                            live, &current, fmt,
+                                                        );
                                                         let path_str = live
                                                             .recording
                                                             .path
@@ -526,9 +530,7 @@ fn dialog_scrim(palette: &Md3Palette, dialog: impl IntoElement) -> gpui::Div {
         .items_center()
         .justify_center()
         .p_6()
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
+        .occlude()
         .child(dialog)
 }
 

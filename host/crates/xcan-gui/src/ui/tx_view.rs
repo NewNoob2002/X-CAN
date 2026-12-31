@@ -539,7 +539,7 @@ impl Desktop {
                         .small()
                         .text_color(palette.outline),
                 )
-                .child(text.no_periodic_jobs);
+                .child(div().flex_1().min_w_0().child(text.no_periodic_jobs));
         }
 
         div()
@@ -622,8 +622,10 @@ impl Desktop {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
+                                    .min_w_0()
                                     .child(status_badge(
                                         status_label,
                                         badge_surface,

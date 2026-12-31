@@ -133,7 +133,7 @@ impl SetupState {
             .as_ref()
             .is_none_or(|source| !sources.contains(source))
         {
-            self.selected = match self.serial_hint.as_deref() {
+            let selected = match self.serial_hint.as_deref() {
                 Some(hint) => {
                     let mut matches = sources.iter().filter(|source| match source {
                         Source::Xcan(serial) | Source::Jcan(serial) => {
@@ -146,6 +146,11 @@ impl SetupState {
                 None if sources.len() == 1 => sources.first().cloned(),
                 None => None,
             };
+            if let Some(source) = selected {
+                self.select_source(source);
+            } else {
+                self.selected = None;
+            }
         }
         self.sources = sources;
         self.scan = ScanStatus::Ready;
@@ -474,7 +479,9 @@ impl DisplayState {
                 })
             }));
         self.ids.sort_unstable_by_key(|row| (row.id, row.extended));
-        self.revision = self.revision.wrapping_add(1);
+        if !self.is_paused() {
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 }
 
@@ -692,7 +699,7 @@ impl LiveState {
             self.display.frames.push(frame);
             self.display.total_pushed = self.display.total_pushed.saturating_add(1);
         }
-        if pushed_any {
+        if pushed_any && !self.display.is_paused() {
             self.display.revision = self.display.revision.wrapping_add(1);
         }
         changed

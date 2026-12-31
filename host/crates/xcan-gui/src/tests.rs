@@ -89,6 +89,25 @@ fn discovery_preselects_usb_serial_and_checks_adapter_settings_before_open() {
 }
 
 #[test]
+fn rescan_normalizes_settings_when_replacing_a_removed_adapter() {
+    let xcan = Source::Xcan("xcan".into());
+    let jcan = Source::Jcan("jcan".into());
+    let mut setup = SetupState::default();
+    setup.set_sources(vec![jcan]);
+    setup.usb.jcan_termination = Some(true);
+    setup.usb.data_bitrate = Some(5_000_000);
+    setup.usb.data_sample_point = Some(750);
+
+    setup.set_sources(vec![xcan.clone()]);
+
+    let config = setup.session_config().unwrap();
+    assert_eq!(config.source, Some(xcan));
+    assert_eq!(config.usb.jcan_termination, None);
+    assert_eq!(config.usb.data_bitrate, None);
+    assert_eq!(config.usb.data_sample_point, None);
+}
+
+#[test]
 fn display_filter_combines_mask_and_id_type_and_defaults_to_exact_id() {
     let matching = frame("123#AA");
     let extended = frame("00000123#AA");
@@ -128,6 +147,7 @@ fn pause_freezes_display_while_batches_and_counters_continue() {
     let mut live = LiveState::opening(Source::Xcan("serial".into()), UsbChannel::default());
     live.apply_batch(batch(SessionState::Running, [frame("100#10")]));
     live.display.set_paused(true);
+    let paused_revision = live.display.revision();
     let mut next = batch(SessionState::Running, [frame("101#20"), frame("102#30")]);
     next.totals.rx = 3;
     next.totals.recording_drops = 1;
@@ -138,6 +158,7 @@ fn pause_freezes_display_while_batches_and_counters_continue() {
     );
     assert_eq!(live.totals.rx, 3);
     assert_eq!(live.totals.recording_drops, 1);
+    assert_eq!(live.display.revision(), paused_revision);
     live.display.filter = DisplayFilter::parse("102", "", FilterIdType::Any).unwrap();
     assert_eq!(live.display.visible_frames().count(), 0);
     live.display.set_paused(false);
@@ -163,6 +184,18 @@ fn frame_ring_keeps_the_latest_capacity_frames() {
     assert_eq!(live.display.evicted_frames(), 3);
     assert_eq!(live.display.visible_frames().count(), LIVE_FRAME_CAPACITY);
     assert_eq!(live.display.visible_frames().next().unwrap().frame.id, 3);
+
+    let revision = live.display.revision();
+    live.apply_batch(batch(SessionState::Running, [frame("123#BB")]));
+    assert_ne!(live.display.revision(), revision);
+    assert_eq!(live.display.live_ring_len(), LIVE_FRAME_CAPACITY);
+    assert_eq!(
+        live.display
+            .live_frame_at(LIVE_FRAME_CAPACITY - 1)
+            .unwrap()
+            .0,
+        LIVE_FRAME_CAPACITY as u64 + 4
+    );
 }
 
 #[test]
@@ -705,9 +738,9 @@ fn ui_forms_navigation_indexed_display_and_setup_normalization_work_end_to_end()
     assert_eq!(forms.periodic.editing, None);
 
     // 5. Recording format switch syncs extension and cancels pending overwrite
-    forms.set_recording_format(live, CaptureFormat::Candump);
+    UiFormState::set_recording_format(live, "new-name.csv", CaptureFormat::Candump);
     assert_eq!(live.recording.format, CaptureFormat::Candump);
-    assert_eq!(live.recording.path.to_str().unwrap(), "capture.log");
+    assert_eq!(live.recording.path.to_str().unwrap(), "new-name.log");
 
     // 6. Bus-Off restart eligibility check
     live.state = SessionState::Running;

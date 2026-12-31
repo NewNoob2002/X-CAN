@@ -2,11 +2,12 @@
 //! and virtualized (`gpui::uniform_list`) frame table.
 
 use gpui::{
-    Context, IntoElement, ParentElement, StatefulInteractiveElement as _, Styled, div,
-    prelude::FluentBuilder as _, px, uniform_list,
+    Context, InteractiveElement as _, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::input::Input;
 use gpui_component::scroll::Scrollbar;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
 use xcan_core::FrameDirection;
 
@@ -303,14 +304,14 @@ impl Desktop {
             .text_xs()
             .font_semibold()
             .text_color(palette.on_surface_variant)
-            .child(div().w(px(64.0)).flex_shrink_0().child(text.seq))
-            .child(div().w(px(108.0)).flex_shrink_0().child(text.timestamp))
-            .child(div().w(px(52.0)).flex_shrink_0().child(text.direction))
-            .child(div().w(px(104.0)).flex_shrink_0().child(text.id))
+            .child(div().w(px(54.0)).flex_shrink_0().child(text.seq))
+            .child(div().w(px(100.0)).flex_shrink_0().child(text.timestamp))
+            .child(div().w(px(68.0)).flex_shrink_0().child(text.direction))
+            .child(div().w(px(86.0)).flex_shrink_0().child(text.id))
             .child(div().w(px(138.0)).flex_shrink_0().child(text.flags))
-            .child(div().w(px(40.0)).flex_shrink_0().child(text.dlc))
-            .child(div().flex_1().min_w(px(180.0)).child(text.data))
-            .child(div().w(px(148.0)).flex_shrink_0().child(text.ascii));
+            .child(div().w(px(34.0)).flex_shrink_0().child(text.dlc))
+            .child(div().flex_1().min_w_0().child(text.data))
+            .child(div().w(px(108.0)).flex_shrink_0().child(text.ascii));
 
         let palette_copy = *palette;
         let list_body = if shown_count == 0 {
@@ -434,11 +435,11 @@ impl Desktop {
                                     ));
                                 }
 
-                                let data_text = if frame.rtr {
+                                let data_text = SharedString::from(if frame.rtr {
                                     format!("RTR ({})", frame.data.len())
                                 } else {
                                     format_hex_bytes(&frame.data)
-                                };
+                                });
 
                                 rows.push(
                                     div()
@@ -456,19 +457,19 @@ impl Desktop {
                                         .text_color(palette_copy.on_surface)
                                         .child(
                                             div()
-                                                .w(px(64.0))
+                                                .w(px(54.0))
                                                 .flex_shrink_0()
                                                 .text_color(palette_copy.on_surface_variant)
                                                 .child(seq.to_string()),
                                         )
                                         .child(
                                             div()
-                                                .w(px(108.0))
+                                                .w(px(100.0))
                                                 .flex_shrink_0()
                                                 .text_color(palette_copy.on_surface_variant)
                                                 .child(format_timestamp(entry)),
                                         )
-                                        .child(div().w(px(52.0)).flex_shrink_0().child(flag_pill(
+                                        .child(div().w(px(68.0)).flex_shrink_0().child(flag_pill(
                                             format_direction(frame.direction),
                                             dir_surface,
                                             dir_text,
@@ -476,7 +477,7 @@ impl Desktop {
                                         )))
                                         .child(
                                             div()
-                                                .w(px(104.0))
+                                                .w(px(86.0))
                                                 .flex_shrink_0()
                                                 .font_semibold()
                                                 .child(format_can_id(frame.id, frame.extended)),
@@ -484,25 +485,30 @@ impl Desktop {
                                         .child(flags)
                                         .child(
                                             div()
-                                                .w(px(40.0))
+                                                .w(px(34.0))
                                                 .flex_shrink_0()
                                                 .text_color(palette_copy.on_surface_variant)
                                                 .child(format_dlc(frame)),
                                         )
                                         .child(
                                             div()
+                                                .id(("frame-data", display_idx))
                                                 .flex_1()
-                                                .min_w(px(180.0))
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
+                                                .min_w_0()
+                                                .text_ellipsis()
+                                                .when(frame.data.len() > 8 && !frame.rtr, |el| {
+                                                    let data = data_text.clone();
+                                                    el.tooltip(move |window, cx| {
+                                                        Tooltip::new(data.clone()).build(window, cx)
+                                                    })
+                                                })
                                                 .child(data_text),
                                         )
                                         .child(
                                             div()
-                                                .w(px(148.0))
+                                                .w(px(108.0))
                                                 .flex_shrink_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
+                                                .text_ellipsis()
                                                 .text_color(palette_copy.on_surface_variant)
                                                 .child(format_ascii_preview(
                                                     &frame.data,

@@ -55,8 +55,7 @@ pub struct Desktop {
     pub(crate) per_id_scroll: UniformListScrollHandle,
     pub(crate) cached_live_indices: Vec<usize>,
     pub(crate) cached_per_id_indices: Vec<usize>,
-    cached_display_revision: u64,
-    last_live_tail_count: usize,
+    cached_display: Option<(ActiveView, u64)>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -318,8 +317,7 @@ impl Desktop {
             per_id_scroll: UniformListScrollHandle::new(),
             cached_live_indices: Vec::new(),
             cached_per_id_indices: Vec::new(),
-            cached_display_revision: u64::MAX,
-            last_live_tail_count: 0,
+            cached_display: None,
             _subscriptions: subscriptions,
         };
         desktop.sync_window_title(window);
@@ -379,9 +377,11 @@ impl Desktop {
                     self.recording_path_input
                         .update(cx, |s, cx| s.set_value(rec_path, window, cx));
                 }
+                self.forms.periodic.cancel_edit();
+                self.forms.recording_dialog_open = false;
+                self.forms.confirm_restart_open = false;
                 self.state.set_active_view(ActiveView::Live);
-                self.cached_display_revision = u64::MAX;
-                self.last_live_tail_count = 0;
+                self.cached_display = None;
                 self.sync_cached_views();
                 self.sync_window_title(window);
             }
@@ -404,26 +404,25 @@ impl Desktop {
 
     pub(crate) fn sync_cached_views(&mut self) {
         let Some(live) = &self.state.live else {
-            self.cached_live_indices.clear();
-            self.cached_per_id_indices.clear();
-            self.last_live_tail_count = 0;
             return;
         };
-        let rev = live.display.revision();
-        if rev == self.cached_display_revision {
+        let view = self.state.active_view;
+        let display = &live.display;
+        let cache_key = (view, display.revision());
+        if self.cached_display == Some(cache_key) {
             return;
         }
-        self.cached_display_revision = rev;
-        self.cached_live_indices = live.display.visible_live_indices();
-        self.cached_per_id_indices = live.display.visible_per_id_indices();
-
-        if live.display.follow_tail
-            && !live.display.is_paused()
-            && self.cached_live_indices.len() != self.last_live_tail_count
-        {
-            self.scroll_live_to_tail();
+        self.cached_display = Some(cache_key);
+        match view {
+            ActiveView::Live => {
+                self.cached_live_indices = display.visible_live_indices();
+                if display.follow_tail && !display.is_paused() {
+                    self.scroll_live_to_tail();
+                }
+            }
+            ActiveView::PerId => self.cached_per_id_indices = display.visible_per_id_indices(),
+            ActiveView::Setup | ActiveView::Transmit => {}
         }
-        self.last_live_tail_count = self.cached_live_indices.len();
     }
 
     pub(crate) fn scroll_live_to_tail(&self) {
