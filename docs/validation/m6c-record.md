@@ -35,9 +35,12 @@
 | --- | --- |
 | 自动语言检测、扫描与最小尺寸 | 默认启动自动跟随中文系统界面，枚举直通的 X-CAN 与 JCAN；即时切换英文并缩放至 920×620 显示完整 |
 | 实机收发与 CSV 录制 | 打开 X-CAN（500 kbit/s / 2 Mbit/s FD），接收对端 JCAN 发出的 Classic（`0x411`）、FD（`0x412`）与 FD+BRS（`0x413`），并从 GUI 单次发送 `0x123#01020304` 获对端确认；窗口正常关闭（约 `0.41 s`），CSV 完整刷盘 4 条记录（3 条 `rx` + 1 条 `tx_echo`） |
+| 录制覆盖确认弹窗 | 目标文件已存在时弹出「Overwrite existing file?」确认框；点击 Cancel 后原文件哨兵内容保持不变；重新确认 Overwrite 后成功覆写并刷盘收到与发送的 5 条记录（含对端发来的 `0x431##1DEADBEEF`） |
+| 周期发送确认弹窗与实发 | 添加 4 帧 50 ms 周期任务（`0x200#AA55`），点击 Start job 后弹出「Confirm periodic transmission」确认框；点击 Confirm 前对端 JCAN 独立采集为 `0` 帧（仅 CSV 表头），确认后完整收到 `4/4` 帧，退出码 `0`（`0.655 s`） |
+| Bus-Off 注入与手动恢复 | JCAN 以 500 kbit/s 周期发送期间由 X-CAN 执行限时 `frame-sync` 注入（20 µs、20 bit 延时，注入 17 帧后总线静默并自动上锁），GUI 显示 `Bus-Off`（`TEC:253`）且 1.5 s 内不自动重启；点击「Restart bus」恢复 `Running` / `Error active`，随后成功接收 X-CAN 发送的 `0x557#BEEF` 并正常退出（退出码 `0`） |
 | 在线分离、重连与干净退出 | 运行中通过 libvirt 在线分离 X-CAN，分离前收到的 `0x421#C0FFEE` 写入 CSV 且关闭退出码 `0`；重新直通后打开通道收到 `0x422#010203`，关闭耗时 `0.408 s`、退出码 `0` 且 CSV 刷盘完整 |
 
-验证结束后两只适配器均已归还 Linux 宿主，复测 20 帧双向 `can-test` 全部匹配。
+验证结束后确认 X-CAN 注入已 `Locked`（剩余解锁时间 `0 ms`）、CAN 通道 `Stopped`，两只适配器均已归还 Linux 宿主，复测 20 帧双向 `can-test` 全部匹配。
 
 ## CI 流程优化验证
 
@@ -46,8 +49,7 @@
 
 ## 未验证项
 
-- Windows 实窗未单独重复 Bus-Off 注入、覆盖确认弹窗及周期发送确认弹窗（已在 Linux 实窗和单元测试中覆盖，Windows Bus-Off 路径另见 M6b 记录）。
 - Linux 物理 SocketCAN `can0` 当前处于 `DOWN` 且无 `CAP_NET_ADMIN` 权限，未验证 GUI 通过物理 SocketCAN 收发。
 - 两节点台架无法在只听端接收时由第三节点提供 ACK，只听实物接收未验。
-- 未在 Windows 本机使用 MSVC + Windows SDK `fxc.exe` 直接构建，Windows Release 二进制通过 Linux `x86_64-pc-windows-gnu` + `GPUI_SHADERS_DIR` 交叉构建并在 Windows 11 实机运行。
+- 未在 Windows 本机安装 MSVC + Windows SDK `fxc.exe` 直接编译（`win11` 虚拟机未安装 Rust/MSVC 工具链），Windows Release 二进制通过 Linux `x86_64-pc-windows-gnu` + `GPUI_SHADERS_DIR` 交叉构建并在 Windows 11 实机运行。
 - 未手动物理拔线，断开路径由 libvirt 在线分离／挂载模拟。
