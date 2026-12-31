@@ -5,11 +5,16 @@ version.workspace = true
 edition.workspace = true
 rust-version = "1.100"
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 xcan-core.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
+gpui_platform.workspace = true
+gpui-kit-assets.workspace = true
+clap.workspace = true
+sys-locale.workspace = true
 
 [lints]
 workspace = true

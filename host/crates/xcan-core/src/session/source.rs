@@ -143,6 +143,16 @@ impl Default for UsbChannel {
 }
 
 impl UsbChannel {
+    /// Check the settings for a source without accessing the adapter or interface.
+    pub fn validate_for(self, source: &Source) -> Result<()> {
+        match source {
+            Source::Xcan(_) => self.timing(true).map(|_| ()),
+            Source::Jcan(_) => self.timing(false).map(|_| ()),
+            Source::SocketCan(_) if cfg!(target_os = "linux") => Ok(()),
+            Source::SocketCan(_) => Err(XcanError::Unsupported("SocketCAN requires Linux".into())),
+        }
+    }
+
     fn timing(self, xcan: bool) -> Result<CanChannelConfig> {
         let modes = CanModeFlags {
             fd: self.data_bitrate.is_some(),

@@ -29,6 +29,8 @@ sys-locale = "0.3.2"
 unicode-width = "0.2.3"
 gpui = "=0.3.0"
 gpui-component = "1.1.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+gpui-kit-assets = { version = "1.1.0", features = ["bundled"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
