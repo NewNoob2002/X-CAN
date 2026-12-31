@@ -1,12 +1,97 @@
 name: CI
 
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
+
+concurrency:
+  # PR and push runs share a group for the same branch and repository. Give main
+  # its own group per run so GitHub cannot replace a pending main run either.
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && format('main-{0}', github.run_id) || format('{0}-{1}', github.event.pull_request.head.repo.full_name || github.repository, github.head_ref && format('refs/heads/{0}', github.head_ref) || github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      firmware: ${{ steps.paths.outputs.firmware }}
+      host_c_tests: ${{ steps.paths.outputs.host_c_tests }}
+      rust_core_tui: ${{ steps.paths.outputs.rust_core_tui }}
+      rust_gui: ${{ steps.paths.outputs.rust_gui }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify changed paths
+        id: paths
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          CI = '.github/workflows/ci.yml'
+          FIRMWARE = ('app/', 'bsp/', 'cmake/', 'driver/', 'interface/', 'lib/',
+                      'middleware/', 'module/', 'osal/', 'platform/')
+          BUILD = (CI, 'CMakeLists.txt', 'CMakePresets.json',
+                   'tools/arch_lint.py', 'tools/check_size.py')
+          WORKSPACE = (CI, 'host/Cargo.toml', 'host/Cargo.lock')
+          CORE = 'host/crates/xcan-core/'
+
+          def git(*args):
+              return subprocess.check_output(['git', *args])
+
+          def diff(base, head):
+              return set(git('diff', '--name-only', '--no-renames', '-z', base, head, '--')
+                         .decode(errors='surrogateescape').split('\0')) - {''}
+
+          def changed_paths(event_name, event):
+              if event_name == 'pull_request':
+                  pr = event['pull_request']
+                  return diff(pr['base']['sha'], pr['head']['sha'])
+              if event_name != 'push':
+                  return None
+
+              before, head, ref = event['before'], event['after'], event['ref']
+              new_ref = before == '0' * 40
+              feature = ref.startswith('refs/heads/') and ref != 'refs/heads/main'
+              paths = set() if new_ref else diff(before, head)
+              if feature or new_ref:
+                  if ref == 'refs/heads/main':
+                      return None
+                  # Include prior work on the branch in case its earlier CI run was canceled.
+                  base = git('merge-base', 'origin/main', head).decode().strip()
+                  paths |= diff(base, head)
+              return paths
+
+          with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as event_file:
+              event = json.load(event_file)
+          try:
+              paths = changed_paths(os.environ['GITHUB_EVENT_NAME'], event)
+          except (KeyError, subprocess.CalledProcessError):
+              print('::warning::Could not determine changed paths. Running all jobs.')
+              paths = None
+
+          def matches(exact, prefixes=()):
+              return paths is None or any(p in exact or p.startswith(prefixes) for p in paths)
+
+          flags = {
+              'firmware': matches(BUILD, FIRMWARE),
+              'host_c_tests': matches((CI, 'project.yml'), FIRMWARE + ('tests/', 'tools/')),
+              'rust_core_tui': matches(WORKSPACE, (CORE, 'host/crates/xcan-tui/')),
+              'rust_gui': matches(WORKSPACE, (CORE, 'host/crates/xcan-gui/')),
+          }
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              for name, enabled in flags.items():
+                  print(f'{name}={str(enabled).lower()}', file=output)
+          PY
+
   firmware:
+    needs: changes
+    if: needs.changes.outputs.firmware == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
@@ -30,6 +115,8 @@ jobs:
           cmake --build --preset "$PRESET"
 
   host-tests:
+    needs: changes
+    if: needs.changes.outputs.host_c_tests == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -49,6 +136,8 @@ jobs:
           ceedling test:all
 
   rust-host:
+    needs: changes
+    if: needs.changes.outputs.rust_core_tui == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -58,9 +147,60 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'host -> target'
       - name: Check and test xcan-core and xcan-tui
         working-directory: host
         run: |
-          cargo clippy -p xcan-core -p xcan-tui --all-targets -- -D warnings
-          cargo test -p xcan-core -p xcan-tui
+          cargo fmt --check -p xcan-core -p xcan-tui
+          cargo clippy --locked -p xcan-core -p xcan-tui --all-targets -- -D warnings
+          cargo test --locked -p xcan-core -p xcan-tui
+
+  rust-gui:
+    needs: changes
+    if: needs.changes.outputs.rust_gui == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install GUI build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'host -> target'
+      - name: Check and test xcan-gui
+        working-directory: host
+        run: |
+          cargo fmt --check -p xcan-gui
+          cargo clippy --locked -p xcan-gui --all-targets -- -D warnings
+          cargo test --locked -p xcan-gui
+
+  ci-gate:
+    needs: [changes, firmware, host-tests, rust-host, rust-gui]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require success for all selected jobs
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          failed=0
+          for result in $RESULTS; do
+            case "$result" in
+              success|skipped) ;;
+              *) failed=1 ;;
+            esac
+          done
+          exit "$failed"
