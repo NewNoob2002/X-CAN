@@ -217,3 +217,4 @@ M1～M3 期间 App 就链接在 0x0800C000，但没有 Boot 时无法独立启�
 - M6a 先支持刷入已签名镜像（`flash`/`boot`/`reboot`/`config`），开发阶段签名暂保留 `tools/xcan_fw.py sign`，待 Rust 上位机全部实机验收后再评估旧 Python 研发脚本的去留。
 - `xcan-core` 另支持 JCAN（JTool-CAN）适配器，实现同一个 `CanBus` 接口，便于用两台设备对测。协议由抓包得出，见 [JCAN USB 协议](protocol/jcan.md)。
 - M6b 已完成 Linux 和 Windows 的双适配器实测，范围及结果见 [M6b 实机验收记录](validation/m6b-record.md)。
+- M6c 的 `xcan-gui` 在同一会话层上提供虚拟化实时帧和按 ID 视图、单次及周期发送、录制和手动 Bus-Off 恢复。桌面语言、主题与显示过滤在 UI 层处理。实测覆盖和限制见 [M6c 实机验收记录](validation/m6c-record.md)。

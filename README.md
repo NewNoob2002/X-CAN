@@ -122,6 +122,25 @@ xcan-tui send --data-bitrate 2000000 --period 100ms --count 10 '123##1AABB'
 
 直连 USB 的已知限制：取消 bulk OUT 请求后，工作线程需要等待系统返回取消结果。若系统始终未完成取消，工作线程会继续等待。TUI 仍按时退出并恢复终端，超时退出时录制可能未完成刷盘。
 
+### 桌面界面
+
+在 `host/` 下使用 Rust 1.100 或更新版本构建。Linux Release 可执行文件位于 `target/release/xcan-gui`，Windows 原生构建对应 `xcan-gui.exe`。
+
+```sh
+cargo build --release -p xcan-gui
+cargo run --release -p xcan-gui -- --lang auto
+```
+
+Ubuntu 原生构建需要 `pkg-config`、`libfontconfig1-dev`、`libfreetype-dev`、`libxcb1-dev`、`libxkbcommon-dev` 和 `libxkbcommon-x11-dev`。Windows 原生构建用 Windows SDK 的 `fxc.exe`。在 Linux 上使用 `--target x86_64-pc-windows-gnu` 交叉构建 Release 时，需将 `GPUI_SHADERS_DIR` 指向同版 `gpui_renderer_d3d11` 构建生成的 `.cso` 文件目录。
+
+- 启动时自动扫描 X-CAN、JCAN 及 Linux SocketCAN。选择适配器和通道参数后点击「打开」。`--serial <USB 序列号>` 可预选指定 USB 适配器。
+- 实时帧支持跟随、暂停和清空。按 ID 视图区分标准与扩展 ID，并标记变化的字节。暂停和显示过滤期间继续接收、计数和录制。
+- 支持经典数据帧、RTR、CAN FD 和 FD+BRS 的单次及周期发送。启动周期任务前需确认。只听模式禁用发送，Bus-Off 后由用户手动重启。
+- 支持 CSV、JSONL、candump 录制。覆盖已有文件前需确认。退出时界面最多等待 3 秒停止会话和刷盘。
+- `--lang auto|zh|en` 默认跟随系统语言。左下角可即时切换中英文和浅色／深色主题，当前通道继续运行。
+
+Linux 和 Windows 的实测覆盖与限制见 [M6c 实机验收记录](docs/validation/m6c-record.md)。
+
 ## CAN 使用
 
 接口名以实际分配结果为准。以 500 kbit/s 启动经典 CAN，再切换到 500 kbit/s 仲裁、2 Mbit/s 数据段的 CAN FD：
